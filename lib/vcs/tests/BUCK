@@ -1,0 +1,32 @@
+cxx_test(
+  name="deltaTest",
+  srcs=[
+    "deltaTest.cpp",
+  ],
+  deps=[
+    "//lib/vcs:vcs",
+    "//gtest:gtest",
+  ],
+)
+
+cxx_test(
+  name="diffTest",
+  srcs=[
+    "diffTest.cpp",
+  ],
+  deps=[
+    "//lib/vcs:vcs",
+    "//gtest:gtest",
+  ],
+)
+
+cxx_test(
+  name="repositoryTest",
+  srcs=[
+    "repositoryTest.cpp",
+  ],
+  deps=[
+    "//lib/vcs:vcs",
+    "//gtest:gtest",
+  ],
+)

@@ -1,0 +1,22 @@
+# Subversion-style versioned file store: svndiff-like binary deltas with FSFS
+# skip-delta chains, rep-sharing, append-only checksummed log, Myers line diff,
+# log / diff / blame.
+cxx_library(
+    name="vcs",
+    srcs=[
+        "delta.cpp",
+        "diff.cpp",
+        "repository.cpp",
+        "storage.cpp",
+    ],
+    exported_headers=[
+        "delta.h",
+        "diff.h",
+        "encoding.h",
+        "repository.h",
+        "storage.h",
+    ],
+    visibility=[
+        "PUBLIC",
+    ],
+)
