@@ -6,7 +6,7 @@ import subprocess
 
 import argparse
 
-YEAR = 2024
+YEAR = 2026
 
 parser = argparse.ArgumentParser(
     description="Prepare directory structure for Advent of Code")
