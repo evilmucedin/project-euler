@@ -379,6 +379,8 @@ subninja lib/stat/tests/build.ninja
 subninja lib/tests/build.ninja
 subninja lib/thread-pool/build.ninja
 subninja lib/thread-pool/tests/build.ninja
+subninja lib/vcs/build.ninja
+subninja lib/vcs/tests/build.ninja
 subninja moodycamel/build.ninja
 subninja num/build.ninja
 subninja num/tests/build.ninja
