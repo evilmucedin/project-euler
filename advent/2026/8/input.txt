@@ -1,0 +1,3 @@
+Seed: rqfdhsgw
+Password start: 1298
+Password length: 16
