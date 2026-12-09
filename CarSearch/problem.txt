@@ -1,0 +1,57 @@
+The runaway car (also told as "the spy on the number line" and "the submarine
+hunt")
+
+Problem
+
+A car drives on an infinite grid. At time 0 it is at a point (x, y), where x
+and y are integers you do not know. Every second it moves by (a, b), where a
+and b are integers you do not know either, so at time t it is at
+
+    (x + a*t, y + b*t).
+
+At each positive integer time t = 1, 2, 3, ... you may name one grid point and
+learn whether the car is at that point at that moment. A miss tells you nothing
+else.
+
+Can you always find the car after finitely many checks? If so, how?
+
+This is a well-known puzzle. It is usually told in one dimension: a spy (or a
+submarine) starts at an unknown integer A on the number line and moves B units
+per time step, and each step you may check one position (or fire one torpedo).
+The version here is the same puzzle in the plane.
+
+Answer
+
+Yes.
+
+The car's whole path is fixed by the four integers (x, y, a, b). There are
+infinitely many such 4-tuples, but they can be written in one list in which
+every tuple has a finite index. For example, list them in order of growing
+|x| + |y| + |a| + |b|: for each value n = 0, 1, 2, ... only finitely many
+tuples have that sum.
+
+Call the list h_1, h_2, h_3, .... At time t take h_t = (x, y, a, b) and check
+the point (x + a*t, y + b*t), which is where the car would be at time t if h_t
+were the truth.
+
+The true tuple is h_T for some finite T. At time T the check is made at the
+car's real position, so the car is found at time T at the latest. It can be
+found earlier, when a wrong tuple happens to give the car's position at that
+moment.
+
+How long it takes
+
+The time is finite but has no bound that holds for every car. If the largest
+of |x|, |y|, |a|, |b| is about N, roughly N^4 tuples come before the true one.
+For the car (10, 10, -10, 10) the program finds it at t = 1762342.
+
+What a hit proves
+
+A hit tells you where the car is at that moment. It does not prove that the
+tuple used for the check is the true one, because different tuples can give
+the same point at the same time.
+
+Files
+
+    carSearch.py      the search and a small demonstration
+    carSearchTest.py  tests; run with: python3 CarSearch/carSearchTest.py
