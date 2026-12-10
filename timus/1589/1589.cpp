@@ -21,10 +21,14 @@ constexpr char PUSH_CHAR[4] = {'U', 'D', 'L', 'R'};
 
 constexpr int MATCH_INF = 100000;
 constexpr int MAX_BOXES = 40;
-constexpr uint32_t MAX_NODES = 1800000;
+constexpr uint32_t MAX_NODES = 1750000;
 constexpr uint32_t TABLE_SIZE = 1U << 22;  // 4,194,304 * 4 B = 16 MB
 constexpr uint32_t TABLE_MASK = TABLE_SIZE - 1;
 constexpr size_t MAX_OUTPUT_LEN = 10000;
+
+// 4x4 local deadlock cache: 524,288 * 4 B = 2 MB.
+constexpr uint32_t WIN4_CACHE_SIZE = 1U << 19;
+constexpr uint32_t WIN4_CACHE_MASK = WIN4_CACHE_SIZE - 1;
 
 inline uint64_t splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
@@ -159,6 +163,15 @@ struct RegionCap {
     int cap;
 };
 
+struct LocalWindow {
+    uint64_t mask = 0;      // 64-bit board mask of the S x S window
+    uint64_t extFloor = 0;  // floorMask & ~mask
+    uint64_t extExit = 0;   // extFloor & ~fwdDeadMask
+    int cells[16];          // local index -> board cell
+    int cellToLocal[64];    // board cell -> local index (or -1)
+    int size = 0;           // 9 for 3x3, 16 for 4x4
+};
+
 struct SokobanSolver {
     uint64_t floorMask = 0;
     uint64_t goalMask = 0;
@@ -167,7 +180,7 @@ struct SokobanSolver {
     int numBoxes = 0;
 
     int goalCells[MAX_BOXES];
-    int goalOrder[MAX_BOXES];     // goal indices sorted deepest/corner-first
+    int goalOrder[MAX_BOXES];
     int initBoxCells[MAX_BOXES];
     int initBoxOrder[MAX_BOXES];
 
@@ -187,13 +200,250 @@ struct SokobanSolver {
     vector<RegionCap> regionCaps;
     vector<int> capsForCell[64];
 
+    // Lazy exact 3x3 local deadlock cache (16 interior windows x 16,384 keys = 256 KB).
+    LocalWindow win3[16];
+    vector<int> win3ForCell[64];
+    vector<uint8_t> dead3Cache;  // 0 = unknown, 1 = alive, 2 = dead
+
+    // Lazy bounded 4x4 local deadlock cache (9 interior windows, 2 MB flat hash table).
+    // Each entry packs: [0..24] key (wid:4, b16:16, p5:5), [25..26] status (1=alive, 2=dead).
+    LocalWindow win4[9];
+    vector<int> win4ForCell[64];
+    vector<uint32_t> dead4Cache;
+
     vector<uint64_t> nodeBoxes;
     vector<uint64_t> nodeMeta;
     vector<uint32_t> table;
 
-    SokobanSolver() : table(TABLE_SIZE, 0) {
+    SokobanSolver()
+        : dead3Cache(16 * 16384, 0),
+          dead4Cache(WIN4_CACHE_SIZE, 0),
+          table(TABLE_SIZE, 0) {
         nodeBoxes.reserve(262144);
         nodeMeta.reserve(262144);
+    }
+
+    void initLocalWindows() {
+        for (int p = 0; p < 64; ++p) {
+            win3ForCell[p].clear();
+            win4ForCell[p].clear();
+        }
+        int id3 = 0;
+        for (int r0 = 1; r0 <= 4; ++r0) {
+            for (int c0 = 1; c0 <= 4; ++c0) {
+                auto& w = win3[id3];
+                w.mask = 0;
+                w.size = 9;
+                for (int p = 0; p < 64; ++p) w.cellToLocal[p] = -1;
+                int idx = 0;
+                for (int dr = 0; dr < 3; ++dr) {
+                    for (int dc = 0; dc < 3; ++dc) {
+                        int cell = (r0 + dr) * 8 + (c0 + dc);
+                        w.cells[idx] = cell;
+                        w.cellToLocal[cell] = idx;
+                        w.mask |= (1ULL << cell);
+                        ++idx;
+                    }
+                }
+                w.extFloor = floorMask & ~w.mask;
+                w.extExit = w.extFloor & ~fwdDeadMask;
+                if (__builtin_popcountll(w.mask & floorMask) >= 3) {
+                    for (int i = 0; i < 9; ++i) {
+                        if (floorMask & (1ULL << w.cells[i])) {
+                            win3ForCell[w.cells[i]].push_back(id3);
+                        }
+                    }
+                }
+                ++id3;
+            }
+        }
+
+        int id4 = 0;
+        for (int r0 = 1; r0 <= 3; ++r0) {
+            for (int c0 = 1; c0 <= 3; ++c0) {
+                auto& w = win4[id4];
+                w.mask = 0;
+                w.size = 16;
+                for (int p = 0; p < 64; ++p) w.cellToLocal[p] = -1;
+                int idx = 0;
+                for (int dr = 0; dr < 4; ++dr) {
+                    for (int dc = 0; dc < 4; ++dc) {
+                        int cell = (r0 + dr) * 8 + (c0 + dc);
+                        w.cells[idx] = cell;
+                        w.cellToLocal[cell] = idx;
+                        w.mask |= (1ULL << cell);
+                        ++idx;
+                    }
+                }
+                w.extFloor = floorMask & ~w.mask;
+                w.extExit = w.extFloor & ~fwdDeadMask;
+                if (__builtin_popcountll(w.mask & floorMask) >= 5) {
+                    for (int i = 0; i < 16; ++i) {
+                        if (floorMask & (1ULL << w.cells[i])) {
+                            win4ForCell[w.cells[i]].push_back(id4);
+                        }
+                    }
+                }
+                ++id4;
+            }
+        }
+    }
+
+    // Sound relaxed mini-BFS on a local SxS window (S=3 or S=4):
+    // All floor cells outside the window are treated as connected free goal-sinks;
+    // any box pushed onto extExit vanishes. If no sequence clears/places all boxes
+    // inside the window within maxStates states (queue exhausted), returns true (DEADLOCK).
+    bool evalLocalWindowDeadlock(const LocalWindow& w, uint64_t initB,
+                                 bool initOut, int initLocalP, int maxStates) const {
+        if ((initB & ~goalMask) == 0) return false;
+
+        // Compact state in mini-BFS: (localBoxMask << 5) | pCode, where pCode=31 means out=true.
+        auto packLocal = [&](uint64_t bMask, bool out, uint64_t mr) -> uint32_t {
+            uint32_t lb = 0;
+            uint64_t tmp = bMask;
+            while (tmp) {
+                int c = __builtin_ctzll(tmp);
+                tmp &= tmp - 1;
+                lb |= (1U << w.cellToLocal[c]);
+            }
+            uint32_t pCode = out ? 31U : static_cast<uint32_t>(w.cellToLocal[__builtin_ctzll(mr & w.mask)]);
+            return (lb << 5) | pCode;
+        };
+
+        struct MiniNode {
+            uint64_t b;
+            uint8_t pCode;  // 31 => out, else local cell index
+        };
+
+        MiniNode q[128];
+        uint32_t visited[128];
+        int head = 0, tail = 0;
+        int visCnt = 0;
+
+        uint8_t p0 = initOut ? 31 : static_cast<uint8_t>(initLocalP);
+        uint64_t mr0 = initOut ? floodReach(w.extFloor, floorMask & ~initB)
+                               : floodReach(1ULL << w.cells[initLocalP], floorMask & ~initB);
+        if (!initOut && (mr0 & w.extFloor)) {
+            p0 = 31;
+            mr0 = floodReach(w.extFloor, floorMask & ~initB);
+        }
+
+        uint32_t k0 = packLocal(initB, p0 == 31, mr0);
+        q[tail++] = {initB, p0};
+        visited[visCnt++] = k0;
+
+        while (head < tail) {
+            MiniNode cur = q[head++];
+            uint64_t b = cur.b;
+            uint64_t freeM = floorMask & ~b;
+            uint64_t mr = (cur.pCode == 31)
+                        ? floodReach(w.extFloor, freeM)
+                        : floodReach(1ULL << w.cells[cur.pCode], freeM);
+
+            uint64_t rem = b;
+            while (rem) {
+                int x = __builtin_ctzll(rem);
+                rem &= rem - 1;
+                for (int d = 0; d < 4; ++d) {
+                    int opp = OPP_DIR[d];
+                    if (!validStep(x, opp) || !validStep(x, d)) continue;
+                    int stand = x + DIR_DELTA[opp];
+                    if (!(mr & (1ULL << stand))) continue;
+                    int to = x + DIR_DELTA[d];
+
+                    uint64_t nb;
+                    if (w.mask & (1ULL << to)) {
+                        if (!(freeM & (1ULL << to))) continue;
+                        if (fwdDeadMask & (1ULL << to)) continue;
+                        nb = (b ^ (1ULL << x)) | (1ULL << to);
+                    } else {
+                        if (!(w.extExit & (1ULL << to))) continue;
+                        nb = b ^ (1ULL << x);  // box exits window to exterior sink
+                    }
+
+                    if ((nb & ~goalMask) == 0) return false;  // solvable!
+
+                    uint64_t nmr = floodReach(1ULL << x, floorMask & ~nb);
+                    bool nout = (nmr & w.extFloor) != 0;
+                    uint32_t nk = packLocal(nb, nout, nmr);
+
+                    bool dup = false;
+                    for (int i = 0; i < visCnt; ++i) {
+                        if (visited[i] == nk) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    if (visCnt >= maxStates) return false;  // cap hit => conservatively alive
+                    visited[visCnt++] = nk;
+                    q[tail++] = {nb, static_cast<uint8_t>(nk & 31U)};
+                }
+            }
+        }
+        return true;  // queue exhausted without solving => 100% proven deadlock!
+    }
+
+    // Check 3x3 (exact, 256 KB flat cache) and 4x4 (bounded 64-state, 2 MB hash cache) local deadlocks.
+    bool isLocalPatternDeadlock(uint64_t boxes, uint64_t reachMask, int movedTo) {
+        // 3x3 checks (only windows containing movedTo with >= 2 boxes inside).
+        for (int wid : win3ForCell[movedTo]) {
+            const auto& w = win3[wid];
+            uint64_t b = boxes & w.mask;
+            if ((b & ~goalMask) == 0 || __builtin_popcountll(b) < 2) continue;
+
+            uint32_t b9 = 0;
+            uint64_t tmp = b;
+            while (tmp) {
+                int c = __builtin_ctzll(tmp);
+                tmp &= tmp - 1;
+                b9 |= (1U << w.cellToLocal[c]);
+            }
+            bool out = (reachMask & w.extFloor) != 0;
+            uint32_t pCode = 9U;
+            if (!out) {
+                uint64_t inR = reachMask & w.mask;
+                if (inR == 0) continue;
+                pCode = static_cast<uint32_t>(w.cellToLocal[__builtin_ctzll(inR)]);
+            }
+            uint32_t key = (b9 << 4) | pCode;
+            uint8_t& slot = dead3Cache[(wid << 14) | key];
+            if (slot == 0) {
+                bool dead = evalLocalWindowDeadlock(w, b, out, static_cast<int>(pCode), 120);
+                slot = dead ? 2 : 1;
+            }
+            if (slot == 2) return true;
+        }
+
+        // 4x4 checks (only windows containing movedTo with >= 3 boxes inside).
+        for (int wid : win4ForCell[movedTo]) {
+            const auto& w = win4[wid];
+            uint64_t b = boxes & w.mask;
+            if ((b & ~goalMask) == 0 || __builtin_popcountll(b) < 3) continue;
+
+            uint32_t b16 = 0;
+            uint64_t tmp = b;
+            while (tmp) {
+                int c = __builtin_ctzll(tmp);
+                tmp &= tmp - 1;
+                b16 |= (1U << w.cellToLocal[c]);
+            }
+            bool out = (reachMask & w.extFloor) != 0;
+            uint32_t pCode = 16U;
+            if (!out) {
+                uint64_t inR = reachMask & w.mask;
+                if (inR == 0) continue;
+                pCode = static_cast<uint32_t>(w.cellToLocal[__builtin_ctzll(inR)]);
+            }
+            uint32_t key = (static_cast<uint32_t>(wid) << 21) | (b16 << 5) | pCode;
+            uint32_t hIdx = static_cast<uint32_t>(splitmix64(key)) & WIN4_CACHE_MASK;
+            uint32_t entry = dead4Cache[hIdx];
+            if ((entry & 0x01FFFFFFU) == key && (entry >> 25) != 0) {
+                if ((entry >> 25) == 2) return true;
+                continue;
+            }
+            bool dead = evalLocalWindowDeadlock(w, b, out, static_cast<int>(pCode), 64);
+            dead4Cache[hIdx] = key | ((dead ? 2U : 1U) << 25);
+            if (dead) return true;
+        }
+        return false;
     }
 
     void precompute() {
@@ -299,7 +549,6 @@ struct SokobanSolver {
             goalDepth[p] = 4 - deg;
         }
 
-        // Order goals from deepest/most-constrained first (packing order).
         for (int g = 0; g < numBoxes; ++g) goalOrder[g] = g;
         sort(goalOrder, goalOrder + numBoxes, [&](int a, int b) {
             int da = goalDepth[goalCells[a]], db = goalDepth[goalCells[b]];
@@ -317,7 +566,6 @@ struct SokobanSolver {
             return goalDepth[initBoxCells[a]] > goalDepth[initBoxCells[b]];
         });
 
-        // Precompute fast bitmask Hall/wall-perimeter capacity constraints.
         vector<uint64_t> distinctGoalSets;
         for (int p = 0; p < 64; ++p) {
             uint64_t gm = fwdGoalMask[p];
@@ -357,6 +605,8 @@ struct SokobanSolver {
                 }
             }
         }
+
+        initLocalWindows();
     }
 
     inline int computePullMinSum(uint64_t boxes, const int pullMin[64]) const {
@@ -371,13 +621,11 @@ struct SokobanSolver {
         return s;
     }
 
-    // Fast O(K^2) packing-order greedy bipartite matching (~40 ns for K=13, 100x faster than Hungarian).
     inline int greedyMatchCost(uint64_t boxes, const int distTable[MAX_BOXES][64],
                                const int targetCells[MAX_BOXES],
                                const int targetOrder[MAX_BOXES]) const {
         uint64_t rem = boxes;
         int total = 0;
-        // First lock boxes already on targets (cost 0).
         uint64_t unplacedMask = 0;
         for (int ti = 0; ti < numBoxes; ++ti) {
             int t = targetOrder[ti];
@@ -388,7 +636,6 @@ struct SokobanSolver {
                 unplacedMask |= (1ULL << ti);
             }
         }
-        // Greedily assign remaining targets in packing order (deepest/corner-first).
         while (unplacedMask) {
             int ti = __builtin_ctzll(unplacedMask);
             unplacedMask &= unplacedMask - 1;
@@ -409,13 +656,12 @@ struct SokobanSolver {
                 total += bestD;
                 rem ^= (1ULL << bestB);
             } else {
-                total += 32;  // soft penalty; exact deadlock checked separately
+                total += 32;
             }
         }
         return total;
     }
 
-    // Fast bitmask Hall's-theorem bipartite matching feasibility check.
     bool hasValidMatching(uint64_t boxes, const uint64_t reachMaskTable[64]) const {
         int matchT[MAX_BOXES];
         for (int g = 0; g < numBoxes; ++g) matchT[g] = -1;
@@ -463,10 +709,7 @@ struct SokobanSolver {
         return true;
     }
 
-    // 100%-sound generation-time deadlock screen:
-    // regionCaps + 2-pass greatest-fixed-point freeze (with dynamic frozen corners) +
-    // frozen-corral partition + dynamic frozen-wall strip check + restricted-cell matching.
-    inline bool isForwardDeadlock(uint64_t boxes, uint64_t reachMask, int movedTo) const {
+    inline bool isForwardDeadlock(uint64_t boxes, uint64_t reachMask, int movedTo) {
         for (int cid : capsForCell[movedTo]) {
             if (__builtin_popcountll(boxes & regionCaps[cid].cellMask) > regionCaps[cid].cap) {
                 return true;
@@ -497,7 +740,6 @@ struct SokobanSolver {
         if (frozen & ~goalMask) return true;
 
         if (frozen != 0) {
-            // Dynamic corners created by walls | permanently-frozen boxes are also permanently dead.
             uint64_t permWalls = (~floorMask) | frozen;
             uint64_t permH = ((permWalls & NOT_RIGHT_COL) << 1) | ((permWalls & NOT_LEFT_COL) >> 1)
                            | (~NOT_LEFT_COL) | (~NOT_RIGHT_COL);
@@ -567,11 +809,11 @@ struct SokobanSolver {
         if (fwdGoalMask[movedTo] != allGoalsBitMask) {
             if (!hasValidMatching(boxes, fwdGoalMask)) return true;
         }
+
+        if (isLocalPatternDeadlock(boxes, reachMask, movedTo)) return true;
         return false;
     }
 
-    // 100%-sound PI-Corral detector (Damgaard / Shoham).
-    // If filterMask != 0, only checks unreachable components touching filterMask.
     int findPICorral(uint64_t boxes, uint64_t reachMask, PushStep outMoves[64], int& outCnt,
                      uint64_t filterMask = 0) const {
         const uint64_t freeMask = floorMask & ~boxes;
@@ -644,7 +886,6 @@ struct SokobanSolver {
         return 0;
     }
 
-    // Fast generation-time check for newly created 0-move PI-Corral deadlocks touching `movedTo`.
     inline bool hasLocalPICorralDeadlock(uint64_t boxes, uint64_t reachMask, int movedTo) const {
         uint64_t adj = orthogonalNeighbors(1ULL << movedTo);
         if (((floorMask & ~boxes & ~reachMask) & adj) == 0) return false;
@@ -788,7 +1029,6 @@ struct SokobanSolver {
         return pen;
     }
 
-    // Forward A* / Weighted A* / Pure Greedy (weightG=0) with either greedyMatch or pullMin.
     bool runForwardSearch(int weightG, int weightH, int offGoalBonus,
                           bool useGreedyMatch, bool useGoalDepth,
                           uint32_t nodeLimit, int timeLimitMs, string& outMoves) {
@@ -871,7 +1111,6 @@ struct SokobanSolver {
         return false;
     }
 
-    // Feature-Space Search (FESS) with fast packing-order greedy matching + PI-Corral.
     bool runFESS(bool useGoalDepth, uint32_t nodeLimit, int timeLimitMs, string& outMoves) {
         resetPool();
         const auto deadline = Clock::now() + chrono::milliseconds(timeLimitMs);
@@ -969,7 +1208,6 @@ struct SokobanSolver {
         return false;
     }
 
-    // Pure Backward Pull Search with fast greedy matching + Hall matching deadlock check.
     bool runBackwardSearch(int weightG, int weightH, uint32_t nodeLimit,
                            int timeLimitMs, string& outMoves) {
         resetPool();
@@ -1054,7 +1292,6 @@ struct SokobanSolver {
         return false;
     }
 
-    // Bidirectional Meet-in-the-Middle Weighted A* with packing-order greedy matching on both sides.
     bool runBidirectional(int weightG, int weightH, uint32_t nodeLimit,
                           int timeLimitMs, string& outMoves) {
         resetPool();
@@ -1234,24 +1471,24 @@ struct SokobanSolver {
         precompute();
 
         string ans;
-        // Phase 1: Fast Weighted A* (w=2, packing-order greedy matching + PI-Corral).
+        // Phase 1: Fast Weighted A* (w=2, greedyMatch + 3x3/4x4 local deadlocks + PI-Corral).
         if (runForwardSearch(1, 2, 1, true, false, 450000, 350, ans)) return ans;
 
-        // Phase 2: Pure Forward Greedy Best-First (wG=0, greedy matching + goal depth) — deep puzzles.
-        if (runForwardSearch(0, 4, 2, true, true, 700000, 500, ans)) return ans;
+        // Phase 2: Pure Push-Optimal A* (w=1, O(1) pullMin + 3x3/4x4 deadlocks) — Oleg Vasilenko engine!
+        if (runForwardSearch(1, 1, 0, false, false, 1200000, 950, ans)) return ans;
 
-        // Phase 3: Feature-Space Search (FESS, packing-order greedy matching) — escapes local minima.
+        // Phase 3: Feature-Space Search (FESS, greedyMatch + 3x3/4x4 deadlocks).
         if (runFESS(false, 1000000, 900, ans)) return ans;
 
-        // Phase 4: Pure Backward Pull Search (w=2 & GBFS) — tight goal-room packing puzzles.
-        if (runBackwardSearch(1, 2, 450000, 350, ans)) return ans;
-        if (runBackwardSearch(0, 1, 450000, 300, ans)) return ans;
+        // Phase 4: Pure Forward Greedy Best-First (wG=0, greedyMatch + goalDepth).
+        if (runForwardSearch(0, 4, 2, true, true, 700000, 500, ans)) return ans;
 
-        // Phase 5: Bidirectional Meet-in-the-Middle Weighted A* (w=2, greedy matching both sides).
-        if (runBidirectional(1, 2, 1500000, 1150, ans)) return ans;
+        // Phase 5: Pure Backward Pull Search (w=2 & GBFS).
+        if (runBackwardSearch(1, 2, 500000, 350, ans)) return ans;
+        if (runBackwardSearch(0, 1, 500000, 300, ans)) return ans;
 
-        // Phase 6: Deep Push-Optimal A* (w=1, O(1) pullMin, up to 1.8M nodes).
-        if (runForwardSearch(1, 1, 0, false, false, MAX_NODES, 1250, ans)) return ans;
+        // Phase 6: Deep Bidirectional Meet-in-the-Middle Weighted A* (w=2, greedyMatch + 3x3/4x4 deadlocks).
+        if (runBidirectional(1, 2, MAX_NODES, 1450, ans)) return ans;
 
         return ans;
     }
