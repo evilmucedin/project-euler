@@ -1,0 +1,10 @@
+cxx_binary(
+  name="10_2",
+  srcs=[
+    "10_2.cpp",
+  ],
+  deps=[
+    "//lib:header",
+    "//advent/lib:aoc",
+  ],
+)
