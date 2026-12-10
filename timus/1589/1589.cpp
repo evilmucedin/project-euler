@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
-#include <queue>
 #include <string>
 #include <vector>
 
@@ -23,7 +22,7 @@ constexpr char PUSH_CHAR[4] = {'U', 'D', 'L', 'R'};
 constexpr int MATCH_INF = 100000;
 constexpr int BIG_INF = 1000000000;
 constexpr int MAX_BOXES = 40;
-constexpr uint32_t MAX_NODES = 1400000;
+constexpr uint32_t MAX_NODES = 1800000;
 constexpr uint32_t TABLE_SIZE = 1U << 22;  // 4,194,304 * 4 B = 16 MB
 constexpr uint32_t TABLE_MASK = TABLE_SIZE - 1;
 constexpr size_t MAX_OUTPUT_LEN = 10000;
@@ -33,6 +32,12 @@ inline uint64_t splitmix64(uint64_t x) {
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
+}
+
+inline uint64_t orthogonalNeighbors(uint64_t mask) {
+    return (mask << 8) | (mask >> 8)
+         | ((mask & NOT_RIGHT_COL) << 1)
+         | ((mask & NOT_LEFT_COL) >> 1);
 }
 
 inline uint64_t floodReach(uint64_t startMask, uint64_t freeMask) {
@@ -49,10 +54,14 @@ inline uint64_t floodReach(uint64_t startMask, uint64_t freeMask) {
     return reach;
 }
 
-inline uint64_t orthogonalNeighbors(uint64_t mask) {
-    return (mask << 8) | (mask >> 8)
-         | ((mask & NOT_RIGHT_COL) << 1)
-         | ((mask & NOT_LEFT_COL) >> 1);
+// Fast incremental reach update after pushing box b -> to.
+inline uint64_t updateReachAfterPush(uint64_t oldReach, int b, int to, uint64_t nFree) {
+    uint64_t toBit = 1ULL << to;
+    if (!(oldReach & toBit) ||
+        __builtin_popcountll(oldReach & orthogonalNeighbors(toBit)) <= 1) {
+        return floodReach((oldReach & ~toBit) | (1ULL << b), nFree);
+    }
+    return floodReach(1ULL << b, nFree);
 }
 
 inline bool validStep(int p, int d) {
@@ -63,19 +72,94 @@ inline bool validStep(int p, int d) {
     return c < 7;
 }
 
-struct Node {
-    uint64_t boxes;
-    uint32_t parent;
-    uint8_t normPlayer;
-    uint8_t boxFrom;  // forward: box cell before push; backward: box cell after pull
-    uint8_t dir;      // forward: push dir; backward: pull dir (reverse push = OPP_DIR[dir])
-    uint8_t side;     // 0 = forward, 1 = backward
+// Fast 4-ary min-heap storing 64-bit keys (priority << 24 | nodeIdx).
+struct QuadMinHeap {
+    vector<uint64_t> a;
+
+    void clear() { a.clear(); }
+    void reserve(size_t cap) { a.reserve(cap); }
+    inline bool empty() const { return a.empty(); }
+    inline size_t size() const { return a.size(); }
+    inline uint64_t top() const { return a[0]; }
+
+    inline void push(uint64_t val) {
+        size_t i = a.size();
+        a.push_back(val);
+        while (i > 0) {
+            size_t p = (i - 1) >> 2;
+            if (a[p] <= val) break;
+            a[i] = a[p];
+            i = p;
+        }
+        a[i] = val;
+    }
+
+    inline uint64_t pop() {
+        uint64_t res = a[0];
+        uint64_t last = a.back();
+        a.pop_back();
+        const size_t n = a.size();
+        if (n > 0) {
+            size_t i = 0;
+            while (true) {
+                size_t c = (i << 2) + 1;
+                if (c >= n) break;
+                size_t best = c;
+                uint64_t bestVal = a[c];
+                size_t end = min(n, c + 4);
+                for (size_t j = c + 1; j < end; ++j) {
+                    if (a[j] < bestVal) {
+                        bestVal = a[j];
+                        best = j;
+                    }
+                }
+                if (last <= bestVal) break;
+                a[i] = bestVal;
+                i = best;
+            }
+            a[i] = last;
+        }
+        return res;
+    }
 };
-static_assert(sizeof(Node) == 16, "Node must be 16 bytes");
+
+// Packed metadata in 64 bits (parallel to nodesBoxes => 16 B/node total):
+// [0..21]  parent (22 bits, 0x3FFFFF = root)
+// [22..27] normPlayer (6 bits)
+// [28..33] boxFrom (6 bits)
+// [34..35] dir (2 bits)
+// [36]     side (0 = fwd, 1 = bwd)
+// [37..49] g (13 bits, max 8191)
+// [50..63] h (14 bits, max 16383)
+constexpr uint32_t ROOT_PARENT = 0x3FFFFFU;
+
+inline uint64_t packMeta(uint32_t parent, uint8_t normP, uint8_t boxFrom,
+                         uint8_t dir, uint8_t side, uint16_t g, uint16_t h) {
+    return (static_cast<uint64_t>(parent & 0x3FFFFFU))
+         | (static_cast<uint64_t>(normP & 63U) << 22)
+         | (static_cast<uint64_t>(boxFrom & 63U) << 28)
+         | (static_cast<uint64_t>(dir & 3U) << 34)
+         | (static_cast<uint64_t>(side & 1U) << 36)
+         | (static_cast<uint64_t>(g & 0x1FFFU) << 37)
+         | (static_cast<uint64_t>(h & 0x3FFFU) << 50);
+}
+
+inline uint32_t metaParent(uint64_t m) { return static_cast<uint32_t>(m & 0x3FFFFFU); }
+inline uint8_t metaNormP(uint64_t m) { return static_cast<uint8_t>((m >> 22) & 63U); }
+inline uint8_t metaBoxFrom(uint64_t m) { return static_cast<uint8_t>((m >> 28) & 63U); }
+inline uint8_t metaDir(uint64_t m) { return static_cast<uint8_t>((m >> 34) & 3U); }
+inline uint8_t metaSide(uint64_t m) { return static_cast<uint8_t>((m >> 36) & 1U); }
+inline uint16_t metaG(uint64_t m) { return static_cast<uint16_t>((m >> 37) & 0x1FFFU); }
+inline uint16_t metaH(uint64_t m) { return static_cast<uint16_t>((m >> 50) & 0x3FFFU); }
 
 struct PushStep {
     int boxFrom;
     int dir;
+};
+
+struct RegionCap {
+    uint64_t cellMask;
+    int cap;
 };
 
 struct SokobanSolver {
@@ -88,22 +172,31 @@ struct SokobanSolver {
     int goalCells[MAX_BOXES];
     int initBoxCells[MAX_BOXES];
 
-    // fwdBoxDist[g][c]: min single-box pushes from c to goalCells[g].
     int fwdBoxDist[MAX_BOXES][64];
+    int fwdPullMin[64];
+    uint64_t fwdGoalMask[64];  // bitmask of goal indices reachable from cell c
+    uint64_t allGoalsBitMask = 0;
     uint64_t fwdDeadMask = 0;
 
-    // bwdBoxDist[b][c]: min single-box pulls from c to initBoxCells[b] (= forward pushes from b to c).
     int bwdBoxDist[MAX_BOXES][64];
+    int bwdPullMin[64];
+    uint64_t bwdBoxMask[64];
     uint64_t bwdDeadMask = 0;
 
-    // Static goal depth bonus: higher penalty for leaving deeper/corner goals empty.
     int goalDepth[64];
 
-    vector<Node> nodes;
+    // Precomputed Hall/wall-perimeter capacity constraints indexed by destination cell `to`.
+    vector<RegionCap> regionCaps;
+    vector<int> capsForCell[64];
+
+    // Compact 16 B/node pool + 16 MB open-addressing hash table.
+    vector<uint64_t> nodeBoxes;
+    vector<uint64_t> nodeMeta;
     vector<uint32_t> table;
 
     SokobanSolver() : table(TABLE_SIZE, 0) {
-        nodes.reserve(262144);
+        nodeBoxes.reserve(262144);
+        nodeMeta.reserve(262144);
     }
 
     void precompute() {
@@ -115,9 +208,13 @@ struct SokobanSolver {
         for (int p = 0; p < 64; ++p) {
             if (initBoxes & (1ULL << p)) initBoxCells[bCnt++] = p;
         }
+        allGoalsBitMask = (numBoxes >= 64) ? ~0ULL : ((1ULL << numBoxes) - 1ULL);
 
-        // Reverse pull BFS from each goal for exact single-box push distances & simple dead squares.
-        uint64_t fwdReachable = 0;
+        // Reverse pull BFS from each goal.
+        for (int p = 0; p < 64; ++p) {
+            fwdPullMin[p] = MATCH_INF;
+            fwdGoalMask[p] = 0;
+        }
         for (int g = 0; g < numBoxes; ++g) {
             for (int p = 0; p < 64; ++p) fwdBoxDist[g][p] = MATCH_INF;
             int q[64];
@@ -143,13 +240,24 @@ struct SokobanSolver {
                 }
             }
             for (int p = 0; p < 64; ++p) {
-                if (fwdBoxDist[g][p] < MATCH_INF) fwdReachable |= (1ULL << p);
+                if (fwdBoxDist[g][p] < MATCH_INF) {
+                    if (fwdBoxDist[g][p] < fwdPullMin[p]) fwdPullMin[p] = fwdBoxDist[g][p];
+                    fwdGoalMask[p] |= (1ULL << g);
+                }
             }
         }
-        fwdDeadMask = floorMask & ~fwdReachable;
+        fwdDeadMask = 0;
+        for (int p = 0; p < 64; ++p) {
+            if ((floorMask & (1ULL << p)) && fwdGoalMask[p] == 0) {
+                fwdDeadMask |= (1ULL << p);
+            }
+        }
 
-        // Forward push BFS from each initial box for backward pull distances & dead squares.
-        uint64_t bwdReachable = 0;
+        // Forward push BFS from each initial box (for backward pull search).
+        for (int p = 0; p < 64; ++p) {
+            bwdPullMin[p] = MATCH_INF;
+            bwdBoxMask[p] = 0;
+        }
         for (int b = 0; b < numBoxes; ++b) {
             for (int p = 0; p < 64; ++p) bwdBoxDist[b][p] = MATCH_INF;
             int q[64];
@@ -175,10 +283,64 @@ struct SokobanSolver {
                 }
             }
             for (int p = 0; p < 64; ++p) {
-                if (bwdBoxDist[b][p] < MATCH_INF) bwdReachable |= (1ULL << p);
+                if (bwdBoxDist[b][p] < MATCH_INF) {
+                    if (bwdBoxDist[b][p] < bwdPullMin[p]) bwdPullMin[p] = bwdBoxDist[b][p];
+                    bwdBoxMask[p] |= (1ULL << b);
+                }
             }
         }
-        bwdDeadMask = floorMask & ~bwdReachable;
+        bwdDeadMask = 0;
+        for (int p = 0; p < 64; ++p) {
+            if ((floorMask & (1ULL << p)) && bwdBoxMask[p] == 0) {
+                bwdDeadMask |= (1ULL << p);
+            }
+        }
+
+        // Build fast bitmask Hall/wall-perimeter capacity constraints.
+        vector<uint64_t> distinctGoalSets;
+        for (int p = 0; p < 64; ++p) {
+            uint64_t gm = fwdGoalMask[p];
+            if (gm != 0 && gm != allGoalsBitMask) {
+                distinctGoalSets.push_back(gm);
+            }
+        }
+        sort(distinctGoalSets.begin(), distinctGoalSets.end());
+        distinctGoalSets.erase(unique(distinctGoalSets.begin(), distinctGoalSets.end()),
+                               distinctGoalSets.end());
+        // Also add pairwise unions of restricted goal sets.
+        vector<uint64_t> candidateSets = distinctGoalSets;
+        const size_t ds = distinctGoalSets.size();
+        for (size_t i = 0; i < ds; ++i) {
+            for (size_t j = i + 1; j < ds; ++j) {
+                uint64_t u = distinctGoalSets[i] | distinctGoalSets[j];
+                if (u != allGoalsBitMask) candidateSets.push_back(u);
+            }
+        }
+        sort(candidateSets.begin(), candidateSets.end());
+        candidateSets.erase(unique(candidateSets.begin(), candidateSets.end()),
+                            candidateSets.end());
+
+        regionCaps.clear();
+        for (int p = 0; p < 64; ++p) capsForCell[p].clear();
+        for (uint64_t gset : candidateSets) {
+            int cap = __builtin_popcountll(gset);
+            uint64_t cm = 0;
+            for (int p = 0; p < 64; ++p) {
+                if (fwdGoalMask[p] != 0 && (fwdGoalMask[p] & ~gset) == 0) {
+                    cm |= (1ULL << p);
+                }
+            }
+            if (__builtin_popcountll(cm) > cap) {
+                int cid = static_cast<int>(regionCaps.size());
+                regionCaps.push_back({cm, cap});
+                uint64_t tmp = cm;
+                while (tmp) {
+                    int p = __builtin_ctzll(tmp);
+                    tmp &= tmp - 1;
+                    capsForCell[p].push_back(cid);
+                }
+            }
+        }
 
         for (int p = 0; p < 64; ++p) {
             int deg = 0;
@@ -189,9 +351,79 @@ struct SokobanSolver {
         }
     }
 
-    // Bit-parallel greatest fixed point of frozen boxes (100% sound).
-    // Returns true if deadlock detected (frozen box off goal, or frozen-corral partition deadlock).
-    inline bool isFreezeOrCorralDeadlock(uint64_t boxes, uint64_t reachMask) const {
+    inline int computePullMinSum(uint64_t boxes, const int pullMin[64]) const {
+        int s = 0;
+        uint64_t tmp = boxes;
+        while (tmp) {
+            int p = __builtin_ctzll(tmp);
+            tmp &= tmp - 1;
+            if (pullMin[p] >= MATCH_INF) return -1;
+            s += pullMin[p];
+        }
+        return s;
+    }
+
+    // Fast bitmask Hall's-theorem bipartite matching feasibility check (only called when
+    // a box lands in a restricted cell with fwdGoalMask[to] != allGoalsBitMask).
+    bool hasValidGoalMatching(uint64_t boxes) const {
+        int matchGoal[MAX_BOXES];
+        for (int g = 0; g < numBoxes; ++g) matchGoal[g] = -1;
+
+        int bPos[MAX_BOXES];
+        int k = 0;
+        uint64_t tmp = boxes;
+        while (tmp) {
+            bPos[k++] = __builtin_ctzll(tmp);
+            tmp &= tmp - 1;
+        }
+
+        // First greedily match boxes with restricted goal sets.
+        uint64_t usedGoals = 0;
+        int unmatched[MAX_BOXES];
+        int uCnt = 0;
+        for (int i = 0; i < k; ++i) {
+            uint64_t avail = fwdGoalMask[bPos[i]] & ~usedGoals;
+            if (avail != 0) {
+                int g = __builtin_ctzll(avail);
+                matchGoal[g] = i;
+                usedGoals |= (1ULL << g);
+            } else {
+                unmatched[uCnt++] = i;
+            }
+        }
+        if (uCnt == 0) return true;
+
+        // Augmenting paths for remaining unmatched boxes.
+        for (int ui = 0; ui < uCnt; ++ui) {
+            uint64_t visitedGoals = 0;
+            auto dfs = [&](auto& self, int bi) -> bool {
+                uint64_t cand = fwdGoalMask[bPos[bi]] & ~visitedGoals;
+                while (cand) {
+                    int g = __builtin_ctzll(cand);
+                    cand &= cand - 1;
+                    visitedGoals |= (1ULL << g);
+                    if (matchGoal[g] == -1 || self(self, matchGoal[g])) {
+                        matchGoal[g] = bi;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!dfs(dfs, unmatched[ui])) return false;
+        }
+        return true;
+    }
+
+    // Fast generation-time deadlock screen: regionCaps + greatest-fixed-point freeze +
+    // frozen-corral partition + dynamic frozen-wall line check + restricted-cell matching.
+    inline bool isForwardDeadlock(uint64_t boxes, uint64_t reachMask, int movedTo) const {
+        for (int cid : capsForCell[movedTo]) {
+            if (__builtin_popcountll(boxes & regionCaps[cid].cellMask) > regionCaps[cid].cap) {
+                return true;
+            }
+        }
+
+        // Bit-parallel greatest fixed point of frozen boxes (100% sound).
         uint64_t frozen = boxes;
         while (true) {
             uint64_t solid = (~floorMask) | frozen;
@@ -209,20 +441,77 @@ struct SokobanSolver {
             frozen = nextFrozen;
         }
         if (frozen & ~goalMask) return true;
+
         if (frozen != 0) {
             uint64_t permFree = floorMask & ~frozen;
             uint64_t permReach = floodReach(reachMask, permFree);
             if ((boxes & ~goalMask) & ~permReach) return true;
             if ((goalMask & ~boxes) & ~permReach) return true;
+
+            // Dynamic frozen-wall strip check around `movedTo`: if `movedTo` is off a goal and
+            // pinned against `~permFree` along a row/col segment with more non-frozen boxes than
+            // non-frozen goals, deadlock!
+            if (!(goalMask & (1ULL << movedTo))) {
+                const uint64_t walls = ~permFree;
+                const int r = movedTo >> 3;
+                const int c = movedTo & 7;
+                // Check horizontal wall along top (r-1) or bottom (r+1).
+                for (int dr : {-1, 1}) {
+                    int nr = r + dr;
+                    if (nr >= 0 && nr < 8 && !(walls & (1ULL << (nr * 8 + c)))) continue;
+                    int lc = c, rc = c;
+                    while (lc > 0 && !(walls & (1ULL << (r * 8 + lc - 1)))) {
+                        if (nr >= 0 && nr < 8 && !(walls & (1ULL << (nr * 8 + lc - 1)))) { lc = -1; break; }
+                        --lc;
+                    }
+                    if (lc < 0) continue;
+                    while (rc < 7 && !(walls & (1ULL << (r * 8 + rc + 1)))) {
+                        if (nr >= 0 && nr < 8 && !(walls & (1ULL << (nr * 8 + rc + 1)))) { rc = -1; break; }
+                        ++rc;
+                    }
+                    if (rc < 0) continue;
+                    int bCnt = 0, gCnt = 0;
+                    for (int x = lc; x <= rc; ++x) {
+                        uint64_t bit = 1ULL << (r * 8 + x);
+                        if (boxes & bit) ++bCnt;
+                        if (goalMask & bit) ++gCnt;
+                    }
+                    if (bCnt > gCnt) return true;
+                }
+                // Check vertical wall along left (c-1) or right (c+1).
+                for (int dc : {-1, 1}) {
+                    int nc = c + dc;
+                    if (nc >= 0 && nc < 8 && !(walls & (1ULL << (r * 8 + nc)))) continue;
+                    int ur = r, dr2 = r;
+                    while (ur > 0 && !(walls & (1ULL << ((ur - 1) * 8 + c)))) {
+                        if (nc >= 0 && nc < 8 && !(walls & (1ULL << ((ur - 1) * 8 + nc)))) { ur = -1; break; }
+                        --ur;
+                    }
+                    if (ur < 0) continue;
+                    while (dr2 < 7 && !(walls & (1ULL << ((dr2 + 1) * 8 + c)))) {
+                        if (nc >= 0 && nc < 8 && !(walls & (1ULL << ((dr2 + 1) * 8 + nc)))) { dr2 = -1; break; }
+                        ++dr2;
+                    }
+                    if (dr2 < 0) continue;
+                    int bCnt = 0, gCnt = 0;
+                    for (int y = ur; y <= dr2; ++y) {
+                        uint64_t bit = 1ULL << (y * 8 + c);
+                        if (boxes & bit) ++bCnt;
+                        if (goalMask & bit) ++gCnt;
+                    }
+                    if (bCnt > gCnt) return true;
+                }
+            }
+        }
+
+        if (fwdGoalMask[movedTo] != allGoalsBitMask) {
+            if (!hasValidGoalMatching(boxes)) return true;
         }
         return false;
     }
 
     // 100%-sound PI-Corral detector (Damgaard / Shoham).
-    // Returns:
-    //  -1 if an unsolved PI-Corral has 0 non-dead inward pushes (provable deadlock),
-    //   1 if a PI-Corral is found and `outMoves` holds its restricted inward pushes,
-    //   0 if no PI-Corral applies (caller should expand all legal pushes).
+    // Returns -1 on provable deadlock, 1 if restricted to PI-Corral moves, 0 otherwise.
     int findPICorral(uint64_t boxes, uint64_t reachMask, PushStep outMoves[64], int& outCnt) const {
         const uint64_t freeMask = floorMask & ~boxes;
         uint64_t unreach = freeMask & ~reachMask;
@@ -240,17 +529,14 @@ struct SokobanSolver {
             uint64_t B = boxes & orthogonalNeighbors(C);
             if (B == 0) continue;
 
-            // Check if corral C (and everything behind B) is unsolved.
             uint64_t noOutFree = floorMask & ~B;
             uint64_t behindC = floodReach(C, noOutFree);
             bool unsolved = ((behindC & goalMask & ~boxes) != 0)
                          || (((boxes & (B | behindC)) & ~goalMask) != 0);
             if (!unsolved) continue;
 
-            // Pretend all boxes outside B vanished: check if every possible push of B
-            // goes strictly INTO C and is already executable from current reachMask.
             uint64_t noOutReach = floodReach(reachMask, noOutFree);
-            if (noOutReach & C) continue;  // another entrance opens if outside boxes move
+            if (noOutReach & C) continue;
 
             bool isPI = true;
             PushStep curMoves[64];
@@ -266,12 +552,8 @@ struct SokobanSolver {
                     int stand = b + DIR_DELTA[opp];
                     int to = b + DIR_DELTA[d];
                     if ((noOutReach & (1ULL << stand)) && (noOutFree & (1ULL << to))) {
-                        if (!(C & (1ULL << to))) {
-                            isPI = false;  // can push outside C
-                            break;
-                        }
-                        if (!(reachMask & (1ULL << stand))) {
-                            isPI = false;  // outside box currently blocks push into C
+                        if (!(C & (1ULL << to)) || !(reachMask & (1ULL << stand))) {
+                            isPI = false;
                             break;
                         }
                         if (!(fwdDeadMask & (1ULL << to))) {
@@ -282,7 +564,7 @@ struct SokobanSolver {
             }
 
             if (isPI) {
-                if (curCnt == 0) return -1;  // provable deadlock
+                if (curCnt == 0) return -1;
                 if (curCnt < bestCnt) {
                     bestCnt = curCnt;
                     for (int i = 0; i < curCnt; ++i) bestMoves[i] = curMoves[i];
@@ -300,36 +582,55 @@ struct SokobanSolver {
         return 0;
     }
 
-    // Generate forward candidate pushes (restricted to PI-Corral when one exists).
-    // Returns -1 on PI-Corral deadlock, otherwise number of candidate pushes in `moves`.
-    inline int generateForwardPushes(uint64_t boxes, uint64_t reachMask, PushStep moves[128]) const {
+    // Fast generation-time check for 0-move PI-Corral deadlocks (catches 3x3 dead pockets!).
+    inline bool hasPICorralDeadlock(uint64_t boxes, uint64_t reachMask) const {
+        PushStep dummy[64];
+        int cnt = 0;
+        return findPICorral(boxes, reachMask, dummy, cnt) == -1;
+    }
+
+    // Bitboard push generation with PI-Corral restriction.
+    inline int generateForwardPushes(uint64_t boxes, uint64_t reach, PushStep moves[128]) const {
         int piCnt = 0;
-        int piRes = findPICorral(boxes, reachMask, moves, piCnt);
+        int piRes = findPICorral(boxes, reach, moves, piCnt);
         if (piRes == -1) return -1;
         if (piRes == 1) return piCnt;
 
-        const uint64_t freeMask = floorMask & ~boxes;
+        const uint64_t goodFree = (floorMask & ~boxes) & ~fwdDeadMask;
         int cnt = 0;
-        uint64_t rem = boxes;
-        while (rem) {
-            int b = __builtin_ctzll(rem);
-            rem &= rem - 1;
-            for (int d = 0; d < 4; ++d) {
-                int opp = OPP_DIR[d];
-                if (!validStep(b, opp) || !validStep(b, d)) continue;
-                int stand = b + DIR_DELTA[opp];
-                if (!(reachMask & (1ULL << stand))) continue;
-                int to = b + DIR_DELTA[d];
-                if (!(freeMask & (1ULL << to))) continue;
-                if (fwdDeadMask & (1ULL << to)) continue;
-                moves[cnt++] = {b, d};
-            }
+
+        // Up (d=0): player at b+8 (reach >> 8), dest at b-8 (goodFree << 8).
+        uint64_t m0 = boxes & (reach >> 8) & (goodFree << 8);
+        while (m0) {
+            int b = __builtin_ctzll(m0);
+            m0 &= m0 - 1;
+            moves[cnt++] = {b, 0};
+        }
+        // Down (d=1): player at b-8 (reach << 8), dest at b+8 (goodFree >> 8).
+        uint64_t m1 = boxes & (reach << 8) & (goodFree >> 8);
+        while (m1) {
+            int b = __builtin_ctzll(m1);
+            m1 &= m1 - 1;
+            moves[cnt++] = {b, 1};
+        }
+        // Left (d=2): player at b+1, dest at b-1.
+        uint64_t m2 = boxes & ((reach & NOT_LEFT_COL) >> 1) & ((goodFree & NOT_RIGHT_COL) << 1);
+        while (m2) {
+            int b = __builtin_ctzll(m2);
+            m2 &= m2 - 1;
+            moves[cnt++] = {b, 2};
+        }
+        // Right (d=3): player at b-1, dest at b+1.
+        uint64_t m3 = boxes & ((reach & NOT_RIGHT_COL) << 1) & ((goodFree & NOT_LEFT_COL) >> 1);
+        while (m3) {
+            int b = __builtin_ctzll(m3);
+            m3 &= m3 - 1;
+            moves[cnt++] = {b, 3};
         }
         return cnt;
     }
 
-    // Exact minimum-weight perfect matching via Hungarian algorithm O(K^3).
-    // Returns -1 if no finite matching exists (Hall's theorem deadlock).
+    // Exact Hungarian min-weight matching (used only in Phase 5 Hungarian FESS).
     int minMatchCost(uint64_t boxes, const int distTable[MAX_BOXES][64]) const {
         const int k = numBoxes;
         if (k == 0) return 0;
@@ -340,54 +641,28 @@ struct SokobanSolver {
             bPos[bi++] = __builtin_ctzll(tmp);
             tmp &= tmp - 1;
         }
-
-        int u[MAX_BOXES + 1];
-        int v[MAX_BOXES + 1];
-        int p[MAX_BOXES + 1];
-        int way[MAX_BOXES + 1];
+        int u[MAX_BOXES + 1], v[MAX_BOXES + 1], p[MAX_BOXES + 1], way[MAX_BOXES + 1];
         int minv[MAX_BOXES + 1];
         bool used[MAX_BOXES + 1];
-
-        for (int i = 0; i <= k; ++i) {
-            u[i] = 0;
-            v[i] = 0;
-            p[i] = 0;
-            way[i] = 0;
-        }
-
+        for (int i = 0; i <= k; ++i) u[i] = v[i] = p[i] = way[i] = 0;
         for (int i = 1; i <= k; ++i) {
             p[0] = i;
             int j0 = 0;
-            for (int j = 0; j <= k; ++j) {
-                minv[j] = BIG_INF;
-                used[j] = false;
-            }
+            for (int j = 0; j <= k; ++j) { minv[j] = BIG_INF; used[j] = false; }
             do {
                 used[j0] = true;
-                int i0 = p[j0];
-                int delta = BIG_INF;
-                int j1 = 0;
+                int i0 = p[j0], delta = BIG_INF, j1 = 0;
                 const int boxCell = bPos[i0 - 1];
                 for (int j = 1; j <= k; ++j) {
                     if (!used[j]) {
                         int cur = distTable[j - 1][boxCell] - u[i0] - v[j];
-                        if (cur < minv[j]) {
-                            minv[j] = cur;
-                            way[j] = j0;
-                        }
-                        if (minv[j] < delta) {
-                            delta = minv[j];
-                            j1 = j;
-                        }
+                        if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
+                        if (minv[j] < delta) { delta = minv[j]; j1 = j; }
                     }
                 }
                 for (int j = 0; j <= k; ++j) {
-                    if (used[j]) {
-                        u[p[j]] += delta;
-                        v[j] -= delta;
-                    } else {
-                        minv[j] -= delta;
-                    }
+                    if (used[j]) { u[p[j]] += delta; v[j] -= delta; }
+                    else minv[j] -= delta;
                 }
                 j0 = j1;
             } while (p[j0] != 0);
@@ -397,12 +672,10 @@ struct SokobanSolver {
                 j0 = j1;
             } while (j0 != 0);
         }
-
         int total = -v[0];
         return (total >= MATCH_INF) ? -1 : total;
     }
 
-    // Reconstruct full move string (walks + pushes) from push sequence and verify legality.
     bool buildAndVerifyMoves(const vector<PushStep>& pushes, string& outMoves) const {
         outMoves.clear();
         uint64_t curBoxes = initBoxes;
@@ -420,8 +693,7 @@ struct SokobanSolver {
             if (!(freeMask & (1ULL << stand)) || !(freeMask & (1ULL << bTo))) return false;
 
             if (curPlayer != stand) {
-                int prevCell[64];
-                int prevDir[64];
+                int prevCell[64], prevDir[64];
                 memset(prevCell, -1, sizeof(prevCell));
                 int q[64];
                 int head = 0, tail = 0;
@@ -467,7 +739,7 @@ struct SokobanSolver {
         uint32_t idx = stateHash(boxes, normPlayer);
         while (table[idx] != 0) {
             uint32_t ni = table[idx] - 1;
-            if (nodes[ni].boxes == boxes && nodes[ni].normPlayer == normPlayer) {
+            if (nodeBoxes[ni] == boxes && metaNormP(nodeMeta[ni]) == normPlayer) {
                 return ni;
             }
             idx = (idx + 1) & TABLE_MASK;
@@ -483,10 +755,17 @@ struct SokobanSolver {
         table[idx] = nodeIdx + 1;
     }
 
+    void resetPool() {
+        nodeBoxes.clear();
+        nodeMeta.clear();
+        memset(table.data(), 0, table.size() * sizeof(uint32_t));
+    }
+
     vector<PushStep> extractForward(uint32_t nodeIdx) const {
         vector<PushStep> res;
-        for (uint32_t cur = nodeIdx; nodes[cur].parent != UINT32_MAX; cur = nodes[cur].parent) {
-            res.push_back({nodes[cur].boxFrom, nodes[cur].dir});
+        for (uint32_t cur = nodeIdx; metaParent(nodeMeta[cur]) != ROOT_PARENT;
+             cur = metaParent(nodeMeta[cur])) {
+            res.push_back({metaBoxFrom(nodeMeta[cur]), metaDir(nodeMeta[cur])});
         }
         reverse(res.begin(), res.end());
         return res;
@@ -494,8 +773,9 @@ struct SokobanSolver {
 
     vector<PushStep> extractBackwardAsForward(uint32_t nodeIdx) const {
         vector<PushStep> res;
-        for (uint32_t cur = nodeIdx; nodes[cur].parent != UINT32_MAX; cur = nodes[cur].parent) {
-            res.push_back({nodes[cur].boxFrom, OPP_DIR[nodes[cur].dir]});
+        for (uint32_t cur = nodeIdx; metaParent(nodeMeta[cur]) != ROOT_PARENT;
+             cur = metaParent(nodeMeta[cur])) {
+            res.push_back({metaBoxFrom(nodeMeta[cur]), OPP_DIR[metaDir(nodeMeta[cur])]});
         }
         return res;
     }
@@ -511,38 +791,36 @@ struct SokobanSolver {
         return pen;
     }
 
-    // Forward Weighted A* / GBFS with PI-Corral pruning.
-    bool runForwardSearch(int weightG, int weightH, int offGoalBonus, bool useGoalDepth,
-                          uint32_t nodeLimit, int timeLimitMs, string& outMoves) {
-        nodes.clear();
-        memset(table.data(), 0, table.size() * sizeof(uint32_t));
+    // Ultra-fast Forward A* / Weighted A* using O(1) incremental pullMin + generation-time deadlocks.
+    bool runFastForwardAStar(int weightG, int weightH, int offGoalBonus,
+                             uint32_t nodeLimit, int timeLimitMs, string& outMoves) {
+        resetPool();
         const auto deadline = Clock::now() + chrono::milliseconds(timeLimitMs);
 
         uint64_t initReach = floodReach(1ULL << initPlayer, floorMask & ~initBoxes);
         uint8_t initNorm = static_cast<uint8_t>(__builtin_ctzll(initReach));
-        int h0 = minMatchCost(initBoxes, fwdBoxDist);
+        int h0 = computePullMinSum(initBoxes, fwdPullMin);
         if (h0 < 0) return false;
 
-        nodes.push_back({initBoxes, UINT32_MAX, initNorm, 0, 0, 0});
+        nodeBoxes.push_back(initBoxes);
+        nodeMeta.push_back(packMeta(ROOT_PARENT, initNorm, 0, 0, 0, 0, static_cast<uint16_t>(h0)));
         insertState(initBoxes, initNorm, 0);
 
-        vector<uint16_t> gCost;
-        gCost.reserve(min<uint32_t>(nodeLimit, 262144));
-        gCost.push_back(0);
-
-        priority_queue<uint64_t, vector<uint64_t>, greater<uint64_t>> pq;
+        QuadMinHeap pq;
+        pq.reserve(min<uint32_t>(nodeLimit, 262144));
         pq.push(static_cast<uint64_t>(h0) << 24);
 
         PushStep moves[128];
         uint32_t popped = 0;
         while (!pq.empty()) {
-            if ((++popped & 1023) == 0 && Clock::now() >= deadline) break;
-            uint32_t curIdx = static_cast<uint32_t>(pq.top() & 0xFFFFFFULL);
-            pq.pop();
+            if ((++popped & 2047) == 0 && Clock::now() >= deadline) break;
+            uint32_t curIdx = static_cast<uint32_t>(pq.pop() & 0xFFFFFFULL);
 
-            const uint64_t boxes = nodes[curIdx].boxes;
-            const uint8_t normP = nodes[curIdx].normPlayer;
-            const uint16_t gc = gCost[curIdx];
+            const uint64_t boxes = nodeBoxes[curIdx];
+            const uint64_t meta = nodeMeta[curIdx];
+            const uint8_t normP = metaNormP(meta);
+            const uint16_t gc = metaG(meta);
+            const uint16_t hc = metaH(meta);
             const uint64_t reach = floodReach(1ULL << normP, floorMask & ~boxes);
 
             int mCnt = generateForwardPushes(boxes, reach, moves);
@@ -561,61 +839,54 @@ struct SokobanSolver {
                     continue;
                 }
 
-                uint64_t nReach = floodReach(1ULL << b, floorMask & ~nBoxes);
+                uint64_t nFree = floorMask & ~nBoxes;
+                uint64_t nReach = updateReachAfterPush(reach, b, to, nFree);
                 uint8_t nNorm = static_cast<uint8_t>(__builtin_ctzll(nReach));
 
                 if (findState(nBoxes, nNorm) != UINT32_MAX) continue;
-                if (isFreezeOrCorralDeadlock(nBoxes, nReach)) continue;
+                if (isForwardDeadlock(nBoxes, nReach, to)) continue;
+                if (hasPICorralDeadlock(nBoxes, nReach)) continue;
 
-                int h = minMatchCost(nBoxes, fwdBoxDist);
-                if (h < 0) continue;
-
-                if (nodes.size() >= nodeLimit) return false;
-                uint32_t ni = static_cast<uint32_t>(nodes.size());
-                nodes.push_back({nBoxes, curIdx, nNorm, static_cast<uint8_t>(b),
-                                 static_cast<uint8_t>(d), 0});
-                gCost.push_back(static_cast<uint16_t>(gc + 1));
+                int nh = static_cast<int>(hc) - fwdPullMin[b] + fwdPullMin[to];
+                if (nodeBoxes.size() >= nodeLimit) return false;
+                uint32_t ni = static_cast<uint32_t>(nodeBoxes.size());
+                uint16_t ng = static_cast<uint16_t>(gc + 1);
+                nodeBoxes.push_back(nBoxes);
+                nodeMeta.push_back(packMeta(curIdx, nNorm, static_cast<uint8_t>(b),
+                                            static_cast<uint8_t>(d), 0, ng,
+                                            static_cast<uint16_t>(nh)));
                 insertState(nBoxes, nNorm, ni);
 
-                uint64_t prio = static_cast<uint64_t>(weightG) * (gc + 1)
-                              + static_cast<uint64_t>(weightH) * h;
+                uint64_t prio = static_cast<uint64_t>(weightG) * ng
+                              + static_cast<uint64_t>(weightH) * static_cast<uint64_t>(nh);
                 if (offGoalBonus > 0) {
                     prio += static_cast<uint64_t>(offGoalBonus) * __builtin_popcountll(nBoxes & ~goalMask);
                 }
-                if (useGoalDepth) {
-                    prio += static_cast<uint64_t>(goalDepthPenalty(nBoxes)) * 2;
-                }
-                uint64_t key = ((prio * 1024ULL + static_cast<uint64_t>(h)) << 24) | ni;
-                pq.push(key);
+                pq.push(((prio * 1024ULL + static_cast<uint64_t>(nh)) << 24) | ni);
             }
         }
         return false;
     }
 
-    // Festival-style Feature-Space Search (FESS) + PI-Corral pruning.
-    // Round-robins across 2D feature buckets (boxesOnGoal, hBucket) so deep packing-order
-    // local minima cannot trap the search.
-    bool runFESS(bool useGoalDepth, uint32_t nodeLimit, int timeLimitMs, string& outMoves) {
-        nodes.clear();
-        memset(table.data(), 0, table.size() * sizeof(uint32_t));
+    // Feature-Space Search (FESS): supports either fast O(1) pullMin or exact Hungarian heuristic.
+    bool runFESS(bool useHungarian, bool useGoalDepth,
+                 uint32_t nodeLimit, int timeLimitMs, string& outMoves) {
+        resetPool();
         const auto deadline = Clock::now() + chrono::milliseconds(timeLimitMs);
 
         uint64_t initReach = floodReach(1ULL << initPlayer, floorMask & ~initBoxes);
         uint8_t initNorm = static_cast<uint8_t>(__builtin_ctzll(initReach));
-        int h0 = minMatchCost(initBoxes, fwdBoxDist);
+        int h0 = useHungarian ? minMatchCost(initBoxes, fwdBoxDist)
+                              : computePullMinSum(initBoxes, fwdPullMin);
         if (h0 < 0) return false;
 
-        nodes.push_back({initBoxes, UINT32_MAX, initNorm, 0, 0, 0});
+        nodeBoxes.push_back(initBoxes);
+        nodeMeta.push_back(packMeta(ROOT_PARENT, initNorm, 0, 0, 0, 0, static_cast<uint16_t>(h0)));
         insertState(initBoxes, initNorm, 0);
-
-        vector<uint16_t> gCost;
-        gCost.reserve(min<uint32_t>(nodeLimit, 262144));
-        gCost.push_back(0);
 
         constexpr int H_BINS = 32;
         const int numBuckets = (numBoxes + 1) * H_BINS;
-        using MinHeap = priority_queue<uint64_t, vector<uint64_t>, greater<uint64_t>>;
-        vector<MinHeap> buckets(numBuckets);
+        vector<QuadMinHeap> buckets(numBuckets);
         vector<int> activeList;
         vector<uint8_t> inActive(numBuckets, 0);
 
@@ -640,12 +911,11 @@ struct SokobanSolver {
         size_t rrCursor = 0;
 
         while (!activeList.empty()) {
-            if ((++popped & 1023) == 0 && Clock::now() >= deadline) break;
+            if ((++popped & 2047) == 0 && Clock::now() >= deadline) break;
             if (rrCursor >= activeList.size()) rrCursor = 0;
             int bid = activeList[rrCursor];
             auto& heap = buckets[bid];
-            uint32_t curIdx = static_cast<uint32_t>(heap.top() & 0xFFFFFFULL);
-            heap.pop();
+            uint32_t curIdx = static_cast<uint32_t>(heap.pop() & 0xFFFFFFULL);
             if (heap.empty()) {
                 inActive[bid] = 0;
                 activeList[rrCursor] = activeList.back();
@@ -654,9 +924,11 @@ struct SokobanSolver {
                 ++rrCursor;
             }
 
-            const uint64_t boxes = nodes[curIdx].boxes;
-            const uint8_t normP = nodes[curIdx].normPlayer;
-            const uint16_t gc = gCost[curIdx];
+            const uint64_t boxes = nodeBoxes[curIdx];
+            const uint64_t meta = nodeMeta[curIdx];
+            const uint8_t normP = metaNormP(meta);
+            const uint16_t gc = metaG(meta);
+            const uint16_t hc = metaH(meta);
             const uint64_t reach = floodReach(1ULL << normP, floorMask & ~boxes);
 
             int mCnt = generateForwardPushes(boxes, reach, moves);
@@ -675,136 +947,52 @@ struct SokobanSolver {
                     continue;
                 }
 
-                uint64_t nReach = floodReach(1ULL << b, floorMask & ~nBoxes);
+                uint64_t nFree = floorMask & ~nBoxes;
+                uint64_t nReach = updateReachAfterPush(reach, b, to, nFree);
                 uint8_t nNorm = static_cast<uint8_t>(__builtin_ctzll(nReach));
 
                 if (findState(nBoxes, nNorm) != UINT32_MAX) continue;
-                if (isFreezeOrCorralDeadlock(nBoxes, nReach)) continue;
+                if (isForwardDeadlock(nBoxes, nReach, to)) continue;
+                if (hasPICorralDeadlock(nBoxes, nReach)) continue;
 
-                int h = minMatchCost(nBoxes, fwdBoxDist);
-                if (h < 0) continue;
+                int nh = useHungarian ? minMatchCost(nBoxes, fwdBoxDist)
+                                      : (static_cast<int>(hc) - fwdPullMin[b] + fwdPullMin[to]);
+                if (nh < 0) continue;
 
-                if (nodes.size() >= nodeLimit) return false;
-                uint32_t ni = static_cast<uint32_t>(nodes.size());
-                nodes.push_back({nBoxes, curIdx, nNorm, static_cast<uint8_t>(b),
-                                 static_cast<uint8_t>(d), 0});
-                gCost.push_back(static_cast<uint16_t>(gc + 1));
+                if (nodeBoxes.size() >= nodeLimit) return false;
+                uint32_t ni = static_cast<uint32_t>(nodeBoxes.size());
+                uint16_t ng = static_cast<uint16_t>(gc + 1);
+                nodeBoxes.push_back(nBoxes);
+                nodeMeta.push_back(packMeta(curIdx, nNorm, static_cast<uint8_t>(b),
+                                            static_cast<uint8_t>(d), 0, ng,
+                                            static_cast<uint16_t>(nh)));
                 insertState(nBoxes, nNorm, ni);
-                pushToBucket(ni, nBoxes, static_cast<uint16_t>(gc + 1), h);
+                pushToBucket(ni, nBoxes, ng, nh);
             }
         }
         return false;
     }
 
-    // Pure Backward Pull Search (pulls boxes out of goalMask back to initBoxes).
-    bool runBackwardSearch(int weightG, int weightH, uint32_t nodeLimit,
-                           int timeLimitMs, string& outMoves) {
-        nodes.clear();
-        memset(table.data(), 0, table.size() * sizeof(uint32_t));
+    // Ultra-fast Bidirectional Meet-in-the-Middle Weighted A* using O(1) incremental pullMin.
+    bool runFastBidirectional(int weightG, int weightH, uint32_t nodeLimit,
+                              int timeLimitMs, string& outMoves) {
+        resetPool();
         const auto deadline = Clock::now() + chrono::milliseconds(timeLimitMs);
 
-        vector<uint16_t> gCost;
-        gCost.reserve(min<uint32_t>(nodeLimit, 262144));
-        priority_queue<uint64_t, vector<uint64_t>, greater<uint64_t>> pq;
-
-        int hb0 = minMatchCost(goalMask, bwdBoxDist);
-        if (hb0 < 0) return false;
-
-        uint64_t bwdFree = floorMask & ~goalMask;
-        uint64_t unvisited = bwdFree;
-        while (unvisited) {
-            int p = __builtin_ctzll(unvisited);
-            uint64_t comp = floodReach(1ULL << p, bwdFree);
-            unvisited &= ~comp;
-            uint8_t normP = static_cast<uint8_t>(__builtin_ctzll(comp));
-            uint32_t ni = static_cast<uint32_t>(nodes.size());
-            nodes.push_back({goalMask, UINT32_MAX, normP, 0, 0, 1});
-            gCost.push_back(0);
-            insertState(goalMask, normP, ni);
-            pq.push((static_cast<uint64_t>(hb0) << 24) | ni);
-        }
-
-        uint32_t popped = 0;
-        while (!pq.empty()) {
-            if ((++popped & 1023) == 0 && Clock::now() >= deadline) break;
-            uint32_t curIdx = static_cast<uint32_t>(pq.top() & 0xFFFFFFULL);
-            pq.pop();
-
-            const uint64_t boxes = nodes[curIdx].boxes;
-            const uint8_t normP = nodes[curIdx].normPlayer;
-            const uint16_t gc = gCost[curIdx];
-            const uint64_t freeMask = floorMask & ~boxes;
-            const uint64_t reach = floodReach(1ULL << normP, freeMask);
-
-            uint64_t rem = boxes;
-            while (rem) {
-                int b = __builtin_ctzll(rem);
-                rem &= rem - 1;
-                for (int d = 0; d < 4; ++d) {
-                    if (!validStep(b, d)) continue;
-                    int to = b + DIR_DELTA[d];
-                    if (!(reach & (1ULL << to))) continue;
-                    if (!validStep(to, d)) continue;
-                    int stand = to + DIR_DELTA[d];
-                    if (!(freeMask & (1ULL << stand))) continue;
-                    if (bwdDeadMask & (1ULL << to)) continue;
-
-                    uint64_t nBoxes = (boxes ^ (1ULL << b)) | (1ULL << to);
-                    uint64_t nReach = floodReach(1ULL << stand, floorMask & ~nBoxes);
-                    uint8_t nNorm = static_cast<uint8_t>(__builtin_ctzll(nReach));
-
-                    if (nBoxes == initBoxes && (nReach & (1ULL << initPlayer))) {
-                        vector<PushStep> pushes;
-                        pushes.push_back({to, OPP_DIR[d]});
-                        auto tail = extractBackwardAsForward(curIdx);
-                        pushes.insert(pushes.end(), tail.begin(), tail.end());
-                        if (buildAndVerifyMoves(pushes, outMoves)) return true;
-                        continue;
-                    }
-
-                    if (findState(nBoxes, nNorm) != UINT32_MAX) continue;
-                    int h = minMatchCost(nBoxes, bwdBoxDist);
-                    if (h < 0) continue;
-
-                    if (nodes.size() >= nodeLimit) return false;
-                    uint32_t ni = static_cast<uint32_t>(nodes.size());
-                    nodes.push_back({nBoxes, curIdx, nNorm, static_cast<uint8_t>(to),
-                                     static_cast<uint8_t>(d), 1});
-                    gCost.push_back(static_cast<uint16_t>(gc + 1));
-                    insertState(nBoxes, nNorm, ni);
-
-                    uint64_t prio = static_cast<uint64_t>(weightG) * (gc + 1)
-                                  + static_cast<uint64_t>(weightH) * h;
-                    pq.push(((prio * 1024ULL + static_cast<uint64_t>(h)) << 24) | ni);
-                }
-            }
-        }
-        return false;
-    }
-
-    // Bidirectional Weighted A* with PI-Corral pruning on forward side and smaller-frontier balance.
-    bool runBidirectionalSearch(int weightG, int weightH, uint32_t nodeLimit,
-                                int timeLimitMs, string& outMoves) {
-        nodes.clear();
-        memset(table.data(), 0, table.size() * sizeof(uint32_t));
-        const auto deadline = Clock::now() + chrono::milliseconds(timeLimitMs);
-
-        vector<uint16_t> gCost;
-        gCost.reserve(min<uint32_t>(nodeLimit, 262144));
-
-        priority_queue<uint64_t, vector<uint64_t>, greater<uint64_t>> pqFwd;
-        priority_queue<uint64_t, vector<uint64_t>, greater<uint64_t>> pqBwd;
+        QuadMinHeap pqFwd, pqBwd;
+        pqFwd.reserve(min<uint32_t>(nodeLimit / 2, 262144));
+        pqBwd.reserve(min<uint32_t>(nodeLimit / 2, 262144));
 
         uint64_t initReach = floodReach(1ULL << initPlayer, floorMask & ~initBoxes);
         uint8_t initNorm = static_cast<uint8_t>(__builtin_ctzll(initReach));
-        int hf0 = minMatchCost(initBoxes, fwdBoxDist);
+        int hf0 = computePullMinSum(initBoxes, fwdPullMin);
         if (hf0 < 0) return false;
-        nodes.push_back({initBoxes, UINT32_MAX, initNorm, 0, 0, 0});
-        gCost.push_back(0);
+        nodeBoxes.push_back(initBoxes);
+        nodeMeta.push_back(packMeta(ROOT_PARENT, initNorm, 0, 0, 0, 0, static_cast<uint16_t>(hf0)));
         insertState(initBoxes, initNorm, 0);
         pqFwd.push((static_cast<uint64_t>(hf0) << 24) | 0ULL);
 
-        int hb0 = minMatchCost(goalMask, bwdBoxDist);
+        int hb0 = computePullMinSum(goalMask, bwdPullMin);
         if (hb0 >= 0) {
             uint64_t bwdFree = floorMask & ~goalMask;
             uint64_t unvisited = bwdFree;
@@ -815,15 +1003,15 @@ struct SokobanSolver {
                 uint8_t normP = static_cast<uint8_t>(__builtin_ctzll(comp));
                 uint32_t existing = findState(goalMask, normP);
                 if (existing != UINT32_MAX) {
-                    if (nodes[existing].side == 0) {
+                    if (metaSide(nodeMeta[existing]) == 0) {
                         auto pushes = extractForward(existing);
                         if (buildAndVerifyMoves(pushes, outMoves)) return true;
                     }
                     continue;
                 }
-                uint32_t ni = static_cast<uint32_t>(nodes.size());
-                nodes.push_back({goalMask, UINT32_MAX, normP, 0, 0, 1});
-                gCost.push_back(0);
+                uint32_t ni = static_cast<uint32_t>(nodeBoxes.size());
+                nodeBoxes.push_back(goalMask);
+                nodeMeta.push_back(packMeta(ROOT_PARENT, normP, 0, 0, 1, 0, static_cast<uint16_t>(hb0)));
                 insertState(goalMask, normP, ni);
                 pqBwd.push((static_cast<uint64_t>(hb0) << 24) | ni);
             }
@@ -832,17 +1020,17 @@ struct SokobanSolver {
         PushStep moves[128];
         uint32_t steps = 0;
         while (!pqFwd.empty() || !pqBwd.empty()) {
-            if ((++steps & 1023) == 0 && Clock::now() >= deadline) break;
-            if (nodes.size() >= nodeLimit) break;
+            if ((++steps & 2047) == 0 && Clock::now() >= deadline) break;
+            if (nodeBoxes.size() >= nodeLimit) break;
 
-            // Expand the smaller frontier to maximize meet-in-the-middle overlap.
             bool expandFwd = !pqFwd.empty() && (pqBwd.empty() || pqFwd.size() <= pqBwd.size());
             if (expandFwd) {
-                uint32_t curIdx = static_cast<uint32_t>(pqFwd.top() & 0xFFFFFFULL);
-                pqFwd.pop();
-                const uint64_t boxes = nodes[curIdx].boxes;
-                const uint8_t normP = nodes[curIdx].normPlayer;
-                const uint16_t gc = gCost[curIdx];
+                uint32_t curIdx = static_cast<uint32_t>(pqFwd.pop() & 0xFFFFFFULL);
+                const uint64_t boxes = nodeBoxes[curIdx];
+                const uint64_t meta = nodeMeta[curIdx];
+                const uint8_t normP = metaNormP(meta);
+                const uint16_t gc = metaG(meta);
+                const uint16_t hc = metaH(meta);
                 const uint64_t reach = floodReach(1ULL << normP, floorMask & ~boxes);
 
                 int mCnt = generateForwardPushes(boxes, reach, moves);
@@ -860,12 +1048,14 @@ struct SokobanSolver {
                         if (buildAndVerifyMoves(pushes, outMoves)) return true;
                         continue;
                     }
-                    uint64_t nReach = floodReach(1ULL << b, floorMask & ~nBoxes);
+
+                    uint64_t nFree = floorMask & ~nBoxes;
+                    uint64_t nReach = updateReachAfterPush(reach, b, to, nFree);
                     uint8_t nNorm = static_cast<uint8_t>(__builtin_ctzll(nReach));
 
                     uint32_t ex = findState(nBoxes, nNorm);
                     if (ex != UINT32_MAX) {
-                        if (nodes[ex].side == 1) {
+                        if (metaSide(nodeMeta[ex]) == 1) {
                             auto pushes = extractForward(curIdx);
                             pushes.push_back({b, d});
                             auto tail = extractBackwardAsForward(ex);
@@ -874,27 +1064,30 @@ struct SokobanSolver {
                         }
                         continue;
                     }
-                    if (isFreezeOrCorralDeadlock(nBoxes, nReach)) continue;
-                    int h = minMatchCost(nBoxes, fwdBoxDist);
-                    if (h < 0) continue;
+                    if (isForwardDeadlock(nBoxes, nReach, to)) continue;
+                    if (hasPICorralDeadlock(nBoxes, nReach)) continue;
 
-                    if (nodes.size() >= nodeLimit) return false;
-                    uint32_t ni = static_cast<uint32_t>(nodes.size());
-                    nodes.push_back({nBoxes, curIdx, nNorm, static_cast<uint8_t>(b),
-                                     static_cast<uint8_t>(d), 0});
-                    gCost.push_back(static_cast<uint16_t>(gc + 1));
+                    int nh = static_cast<int>(hc) - fwdPullMin[b] + fwdPullMin[to];
+                    if (nodeBoxes.size() >= nodeLimit) return false;
+                    uint32_t ni = static_cast<uint32_t>(nodeBoxes.size());
+                    uint16_t ng = static_cast<uint16_t>(gc + 1);
+                    nodeBoxes.push_back(nBoxes);
+                    nodeMeta.push_back(packMeta(curIdx, nNorm, static_cast<uint8_t>(b),
+                                                static_cast<uint8_t>(d), 0, ng,
+                                                static_cast<uint16_t>(nh)));
                     insertState(nBoxes, nNorm, ni);
 
-                    uint64_t prio = static_cast<uint64_t>(weightG) * (gc + 1)
-                                  + static_cast<uint64_t>(weightH) * h;
-                    pqFwd.push(((prio * 1024ULL + static_cast<uint64_t>(h)) << 24) | ni);
+                    uint64_t prio = static_cast<uint64_t>(weightG) * ng
+                                  + static_cast<uint64_t>(weightH) * static_cast<uint64_t>(nh);
+                    pqFwd.push(((prio * 1024ULL + static_cast<uint64_t>(nh)) << 24) | ni);
                 }
             } else {
-                uint32_t curIdx = static_cast<uint32_t>(pqBwd.top() & 0xFFFFFFULL);
-                pqBwd.pop();
-                const uint64_t boxes = nodes[curIdx].boxes;
-                const uint8_t normP = nodes[curIdx].normPlayer;
-                const uint16_t gc = gCost[curIdx];
+                uint32_t curIdx = static_cast<uint32_t>(pqBwd.pop() & 0xFFFFFFULL);
+                const uint64_t boxes = nodeBoxes[curIdx];
+                const uint64_t meta = nodeMeta[curIdx];
+                const uint8_t normP = metaNormP(meta);
+                const uint16_t gc = metaG(meta);
+                const uint16_t hc = metaH(meta);
                 const uint64_t freeMask = floorMask & ~boxes;
                 const uint64_t reach = floodReach(1ULL << normP, freeMask);
 
@@ -926,7 +1119,7 @@ struct SokobanSolver {
 
                         uint32_t ex = findState(nBoxes, nNorm);
                         if (ex != UINT32_MAX) {
-                            if (nodes[ex].side == 0) {
+                            if (metaSide(nodeMeta[ex]) == 0) {
                                 auto pushes = extractForward(ex);
                                 pushes.push_back({to, OPP_DIR[d]});
                                 auto tail = extractBackwardAsForward(curIdx);
@@ -936,19 +1129,19 @@ struct SokobanSolver {
                             continue;
                         }
 
-                        int h = minMatchCost(nBoxes, bwdBoxDist);
-                        if (h < 0) continue;
-
-                        if (nodes.size() >= nodeLimit) return false;
-                        uint32_t ni = static_cast<uint32_t>(nodes.size());
-                        nodes.push_back({nBoxes, curIdx, nNorm, static_cast<uint8_t>(to),
-                                         static_cast<uint8_t>(d), 1});
-                        gCost.push_back(static_cast<uint16_t>(gc + 1));
+                        int nh = static_cast<int>(hc) - bwdPullMin[b] + bwdPullMin[to];
+                        if (nodeBoxes.size() >= nodeLimit) return false;
+                        uint32_t ni = static_cast<uint32_t>(nodeBoxes.size());
+                        uint16_t ng = static_cast<uint16_t>(gc + 1);
+                        nodeBoxes.push_back(nBoxes);
+                        nodeMeta.push_back(packMeta(curIdx, nNorm, static_cast<uint8_t>(to),
+                                                    static_cast<uint8_t>(d), 1, ng,
+                                                    static_cast<uint16_t>(nh)));
                         insertState(nBoxes, nNorm, ni);
 
-                        uint64_t prio = static_cast<uint64_t>(weightG) * (gc + 1)
-                                      + static_cast<uint64_t>(weightH) * h;
-                        pqBwd.push(((prio * 1024ULL + static_cast<uint64_t>(h)) << 24) | ni);
+                        uint64_t prio = static_cast<uint64_t>(weightG) * ng
+                                      + static_cast<uint64_t>(weightH) * static_cast<uint64_t>(nh);
+                        pqBwd.push(((prio * 1024ULL + static_cast<uint64_t>(nh)) << 24) | ni);
                     }
                 }
             }
@@ -961,24 +1154,20 @@ struct SokobanSolver {
         precompute();
 
         string ans;
-        // Phase 1: Fast Weighted A* (w=3) + PI-Corral — solves most levels in < 10 ms.
-        if (runForwardSearch(1, 3, 2, false, 150000, 250, ans)) return ans;
+        // Phase 1: Ultra-fast Weighted A* (w=2, O(1) pullMin, generation-time deadlocks).
+        if (runFastForwardAStar(1, 2, 1, 500000, 450, ans)) return ans;
 
-        // Phase 2: Feature-Space Search (FESS) + PI-Corral — escapes deep packing local minima.
-        if (runFESS(false, 450000, 800, ans)) return ans;
+        // Phase 2: Ultra-fast Feature-Space Search (FESS, O(1) pullMin) — escapes local minima.
+        if (runFESS(false, false, 900000, 900, ans)) return ans;
 
-        // Phase 3: Pure Backward Pull Search (w=2 & GBFS) — crushes tight goal-room puzzles.
-        if (runBackwardSearch(1, 2, 300000, 400, ans)) return ans;
-        if (runBackwardSearch(0, 1, 300000, 350, ans)) return ans;
+        // Phase 3: Ultra-fast Bidirectional Meet-in-the-Middle Weighted A* (w=2).
+        if (runFastBidirectional(1, 2, 1500000, 1200, ans)) return ans;
 
-        // Phase 4: Bidirectional Meet-in-the-Middle Weighted A* (w=2) + PI-Corral.
-        if (runBidirectionalSearch(1, 2, 800000, 1000, ans)) return ans;
+        // Phase 4: Deep Push-Optimal A* (w=1, O(1) pullMin, up to 1.8M nodes).
+        if (runFastForwardAStar(1, 1, 0, MAX_NODES, 1350, ans)) return ans;
 
-        // Phase 5: Deep FESS with goal-depth guidance + PI-Corral.
-        if (runFESS(true, MAX_NODES, 1100, ans)) return ans;
-
-        // Phase 6: Push-optimal A* (w=1) + PI-Corral fallback.
-        if (runForwardSearch(1, 1, 0, false, MAX_NODES, 950, ans)) return ans;
+        // Phase 5: Hungarian-guided FESS with goal-depth penalty for heavy goal-contention levels.
+        if (runFESS(true, true, 900000, 950, ans)) return ans;
 
         return ans;
     }
@@ -999,7 +1188,6 @@ int main() {
     }
     if (lines.empty()) return 0;
 
-    // Trim any common leading blank columns in case input is indented.
     size_t minLead = 64;
     for (const auto& l : lines) {
         size_t pos = l.find_first_not_of(' ');
@@ -1036,9 +1224,7 @@ int main() {
     }
 
     if (solver.initPlayer == -1) return 0;
-    // Only cells inside the closed room reachable from the player are valid floor cells.
     solver.floorMask = floodReach(1ULL << solver.initPlayer, nonWall);
-    // Strip any already-solved boxes sitting in disconnected pockets outside the room.
     uint64_t solvedOutside = (solver.initBoxes & solver.goalMask) & ~solver.floorMask;
     solver.initBoxes &= ~solvedOutside;
     solver.goalMask &= ~solvedOutside;
