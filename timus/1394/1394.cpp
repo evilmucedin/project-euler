@@ -93,7 +93,7 @@ inline uint64_t splitmix64(uint64_t x) {
 struct DeadTable {
     static constexpr uint32_t SIZE = 1U << 20;  // 1,048,576 * 16 B = 16 MB
     static constexpr uint32_t MASK = SIZE - 1;
-    static constexpr uint32_t MAX_LOAD = SIZE / 2;
+    static constexpr uint32_t MAX_LOAD = (SIZE * 3) / 5;
 
     struct Slot {
         uint64_t h1 = 0;
@@ -298,9 +298,9 @@ vector<uint64_t> countMultisetWays(const vector<int>& vals, const vector<int>& c
     return dp;
 }
 
-// Engine 1: Bin-by-Bin backtracking with 128-bit Zobrist transposition table,
-// DynBits all-bipartition reachability pruning, large-item pigeonhole bounds,
-// and exact 2-bin DP base case.
+// Engine 1: Memoized Bin-by-Bin backtracking with 128-bit Zobrist DeadTable,
+// active-item-compacted DynBits suffix reachability, forced large-item propagation,
+// canonical item anchoring for equal-capacity suffixes, and feasibility-first 2-bin leaf.
 struct BinByBinSolver {
     enum class BinOrder { RootMRV, SmallestFirst, LargestFirst, Random };
     enum class ShipOrder { Desc, Asc, Random };
@@ -313,8 +313,10 @@ struct BinByBinSolver {
     vector<int> cap;
     vector<int> remBinSum;
     vector<int> maxRemCap;
-    vector<vector<int>> reqSums;  // mirrored subset sums <= remBinSum[b]/2
+    vector<bool> allRemEqual;
+    vector<vector<int>> reqSums;
     vector<vector<int>> takeVec;
+    vector<vector<int>> activeList;  // activeList[b] = indices with cnt > 0 && vals <= remTarget
     vector<vector<DynBits>> sufReach;
     vector<vector<int>> sol;
     ShipOrder shipOrder = ShipOrder::Desc;
@@ -337,6 +339,15 @@ struct BinByBinSolver {
             return true;
         }
         return false;
+    }
+
+    inline void updateCnt(int idx, int newC) {
+        const auto& zk = zobrist();
+        const int oldC = cnt[idx];
+        if (oldC == newC) return;
+        curH1 ^= zk.zCnt1[idx][oldC] ^ zk.zCnt1[idx][newC];
+        curH2 ^= zk.zCnt2[idx][oldC] ^ zk.zCnt2[idx][newC];
+        cnt[idx] = newC;
     }
 
     bool quickFeasible(int b) const {
@@ -372,35 +383,47 @@ struct BinByBinSolver {
         return true;
     }
 
-    // Build suffix reachability for bin `b` up to `cap[b]` (tiny word count!).
-    void buildSufReach(int b, int nWords) {
+    // Build suffix reachability only over compacted active items for bin `b`.
+    bool buildActiveSufReach(int b, int target) {
+        auto& act = activeList[b];
+        act.clear();
+        for (int i = 0; i < d; ++i) {
+            if (cnt[i] > 0 && vals[i] <= target) act.push_back(i);
+        }
+        const int k = static_cast<int>(act.size());
+        const int nWords = wordsFor(target);
         auto& sr = sufReach[b];
-        sr[d].resetOne(nWords);
-        for (int i = d - 1; i >= 0; --i) {
-            sr[i].copyFrom(sr[i + 1], nWords);
-            int c = cnt[i];
-            int w = vals[i];
+        sr[k].resetOne(nWords);
+        for (int pos = k - 1; pos >= 0; --pos) {
+            const int idx = act[pos];
+            sr[pos].copyFrom(sr[pos + 1], nWords);
+            int c = cnt[idx];
+            const int w = vals[idx];
+            const int maxUseful = min(c, target / w);
+            c = maxUseful;
             for (int p = 1; c > 0; p <<= 1) {
                 int take = min(p, c);
                 c -= take;
-                sr[i].orShiftInPlace(take * w, nWords);
+                sr[pos].orShiftInPlace(take * w, nWords);
             }
         }
+        return sr[0].test(target);
     }
 
-    // Check reachability of all remaining individual bins (and mirrored bipartitions
-    // when half is moderate).
+    // Check reachability of remaining bins (and mirrored bipartitions when half <= 1600).
     bool checkRemainingReachable(int b) const {
         const int half = remBinSum[b] / 2;
         const int maxIndiv = min(maxRemCap[b], half);
-        // Check up to `half` when small (<= 1600 -> <= 26 words), else `maxIndiv`.
         const int checkLim = (half <= 1600) ? half : maxIndiv;
         const int nWords = wordsFor(checkLim);
         static DynBits reach;
         reach.resetOne(nWords);
         for (int i = 0; i < d; ++i) {
             int c = cnt[i];
-            int w = vals[i];
+            if (c == 0) continue;
+            const int w = vals[i];
+            if (w > checkLim) continue;
+            c = min(c, checkLim / w);
             for (int p = 1; c > 0; p <<= 1) {
                 int take = min(p, c);
                 c -= take;
@@ -422,40 +445,53 @@ struct BinByBinSolver {
         return true;
     }
 
-    bool fillBin(int b, int idx, int rem) {
-        if (checkFillTime()) return false;
-        while (idx < d && (cnt[idx] == 0 || vals[idx] > rem)) {
-            takeVec[b][idx] = 0;
-            ++idx;
+    // Fast feasibility-only check for 2-bin leaf using binary-split DynBits (zero alloc).
+    bool feasibleTwoBins() const {
+        const int target = min(cap[m - 2], cap[m - 1]);
+        const int nWords = wordsFor(target);
+        static DynBits bits;
+        bits.resetOne(nWords);
+        for (int i = 0; i < d; ++i) {
+            int c = cnt[i];
+            if (c == 0) continue;
+            const int w = vals[i];
+            if (w > target) continue;
+            c = min(c, target / w);
+            for (int p = 1; c > 0; p <<= 1) {
+                int take = min(p, c);
+                c -= take;
+                bits.orShiftInPlace(take * w, nWords);
+            }
+            if (bits.test(target)) return true;
         }
+        return bits.test(target);
+    }
+
+    bool fillBin(int b, int pos, int rem) {
+        if (checkFillTime()) return false;
+        const auto& act = activeList[b];
+        const int k = static_cast<int>(act.size());
+        while (pos < k && vals[act[pos]] > rem) ++pos;
         if (rem == 0) {
-            for (int i = idx; i < d; ++i) takeVec[b][i] = 0;
             return solveBin(b + 1);
         }
-        if (idx == d) return false;
+        if (pos == k) return false;
 
-        const auto& zk = zobrist();
+        const int idx = act[pos];
         const int c = cnt[idx];
         const int w = vals[idx];
         const int maxTake = min(c, rem / w);
-        const auto& nextReach = sufReach[b][idx + 1];
+        const auto& nextReach = sufReach[b][pos + 1];
 
         auto tryTake = [&](int t) -> bool {
             const int nrem = rem - t * w;
             if (!nextReach.test(nrem)) return false;
-            const int nc = c - t;
-            curH1 ^= zk.zCnt1[idx][c] ^ zk.zCnt1[idx][nc];
-            curH2 ^= zk.zCnt2[idx][c] ^ zk.zCnt2[idx][nc];
-            cnt[idx] = nc;
-            takeVec[b][idx] = t;
-            bool ok = (nrem == 0) ? ([&]() {
-                for (int i = idx + 1; i < d; ++i) takeVec[b][i] = 0;
-                return solveBin(b + 1);
-            })() : fillBin(b, idx + 1, nrem);
+            updateCnt(idx, c - t);
+            takeVec[b][idx] += t;
+            bool ok = (nrem == 0) ? solveBin(b + 1) : fillBin(b, pos + 1, nrem);
             if (ok) return true;
-            cnt[idx] = c;
-            curH1 ^= zk.zCnt1[idx][c] ^ zk.zCnt1[idx][nc];
-            curH2 ^= zk.zCnt2[idx][c] ^ zk.zCnt2[idx][nc];
+            takeVec[b][idx] -= t;
+            updateCnt(idx, c);
             return false;
         };
 
@@ -478,18 +514,26 @@ struct BinByBinSolver {
                 if (nextReach.test(rem - t * w)) valid[vc++] = t;
             }
             if (vc > 1) shuffle(valid, valid + vc, rng);
-            for (int k = 0; k < vc; ++k) {
-                if (tryTake(valid[k])) return true;
+            for (int j = 0; j < vc; ++j) {
+                if (tryTake(valid[j])) return true;
                 if (aborted) return false;
             }
         }
-        takeVec[b][idx] = 0;
         return false;
     }
 
     bool solveBin(int b) {
         if (aborted) return false;
+        const auto& zk = zobrist();
+        const uint64_t kh1 = curH1 ^ zk.zBin1[b];
+        const uint64_t kh2 = curH2 ^ zk.zBin2[b];
+        if (dead != nullptr && dead->contains(kh1, kh2)) return false;
+
         if (b == m - 2) {
+            if (!feasibleTwoBins()) {
+                if (dead != nullptr) dead->insert(kh1, kh2);
+                return false;
+            }
             vector<int> remItems;
             remItems.reserve(100);
             for (int i = 0; i < d; ++i) {
@@ -511,11 +555,6 @@ struct BinByBinSolver {
             return true;
         }
 
-        const auto& zk = zobrist();
-        const uint64_t kh1 = curH1 ^ zk.zBin1[b];
-        const uint64_t kh2 = curH2 ^ zk.zBin2[b];
-        if (dead != nullptr && dead->contains(kh1, kh2)) return false;
-
         if (++states > stateBudget || ((states & 63) == 0 && Clock::now() >= deadline)) {
             aborted = true;
             return false;
@@ -526,13 +565,74 @@ struct BinByBinSolver {
             return false;
         }
 
-        buildSufReach(b, wordsFor(cap[b]));
-        if (!sufReach[b][0].test(cap[b])) {
-            if (dead != nullptr) dead->insert(kh1, kh2);
-            return false;
+        // Forced items: any remaining item larger than maxRemCap[b + 1] MUST go into bin `b`.
+        int remTarget = cap[b];
+        vector<pair<int, int>> forced;
+        const int maxLater = maxRemCap[b + 1];
+        for (int i = 0; i < d; ++i) {
+            if (cnt[i] > 0 && vals[i] > maxLater) {
+                int need = cnt[i] * vals[i];
+                if (need > remTarget) {
+                    for (const auto& kv : forced) {
+                        takeVec[b][kv.first] -= kv.second;
+                        updateCnt(kv.first, cnt[kv.first] + kv.second);
+                    }
+                    if (dead != nullptr) dead->insert(kh1, kh2);
+                    return false;
+                }
+                forced.push_back({i, cnt[i]});
+                remTarget -= need;
+                takeVec[b][i] += cnt[i];
+                updateCnt(i, 0);
+            }
         }
 
-        if (fillBin(b, 0, cap[b])) return true;
+        // Canonical item anchoring when all remaining bins b..m-1 have equal capacity.
+        // Sound with DeadTable because anchorIdx depends only on (b, cnt[]).
+        int anchorIdx = -1;
+        if (allRemEqual[b] && remTarget > 0) {
+            for (int i = 0; i < d; ++i) {
+                if (cnt[i] == 0) continue;
+                if (anchorIdx == -1 || cnt[i] < cnt[anchorIdx] ||
+                    (cnt[i] == cnt[anchorIdx] && vals[i] > vals[anchorIdx])) {
+                    anchorIdx = i;
+                }
+            }
+            if (anchorIdx != -1) {
+                if (vals[anchorIdx] > remTarget) {
+                    for (const auto& kv : forced) {
+                        takeVec[b][kv.first] -= kv.second;
+                        updateCnt(kv.first, cnt[kv.first] + kv.second);
+                    }
+                    if (dead != nullptr) dead->insert(kh1, kh2);
+                    return false;
+                }
+                remTarget -= vals[anchorIdx];
+                takeVec[b][anchorIdx] += 1;
+                updateCnt(anchorIdx, cnt[anchorIdx] - 1);
+            }
+        }
+
+        auto undoForced = [&]() {
+            if (anchorIdx != -1) {
+                takeVec[b][anchorIdx] -= 1;
+                updateCnt(anchorIdx, cnt[anchorIdx] + 1);
+            }
+            for (const auto& kv : forced) {
+                takeVec[b][kv.first] -= kv.second;
+                updateCnt(kv.first, cnt[kv.first] + kv.second);
+            }
+        };
+
+        bool ok = false;
+        if (remTarget == 0) {
+            ok = solveBin(b + 1);
+        } else if (buildActiveSufReach(b, remTarget)) {
+            ok = fillBin(b, 0, remTarget);
+        }
+
+        if (ok) return true;
+        undoForced();
         if (!aborted && dead != nullptr) {
             dead->insert(kh1, kh2);
         }
@@ -541,7 +641,8 @@ struct BinByBinSolver {
 
     bool run(const Instance& inst, BinOrder bOrd, ShipOrder sOrd,
              bool randTake, int64_t maxStates, int timeLimitMs,
-             uint32_t seed, DeadTable* deadTable, vector<vector<int>>& outSol) {
+             uint32_t seed, DeadTable* deadTable, vector<vector<int>>& outSol,
+             vector<int>* outBinOrder = nullptr) {
         m = inst.m;
         shipOrder = sOrd;
         randomTakeOrder = randTake;
@@ -602,6 +703,7 @@ struct BinByBinSolver {
         } else {
             shuffle(binIdxMap.begin(), binIdxMap.end(), rng);
         }
+        if (outBinOrder != nullptr) *outBinOrder = binIdxMap;
 
         cap.resize(m);
         for (int i = 0; i < m; ++i) cap[i] = inst.rows[binIdxMap[i]];
@@ -617,10 +719,12 @@ struct BinByBinSolver {
 
         remBinSum.assign(m, 0);
         maxRemCap.assign(m, 0);
+        allRemEqual.assign(m, true);
         reqSums.assign(m, {});
         for (int b = m - 1; b >= 0; --b) {
             remBinSum[b] = cap[b] + (b + 1 < m ? remBinSum[b + 1] : 0);
             maxRemCap[b] = max(cap[b], b + 1 < m ? maxRemCap[b + 1] : 0);
+            allRemEqual[b] = (b == m - 1) ? true : (cap[b] == cap[b + 1] && allRemEqual[b + 1]);
         }
         for (int b = 0; b < m - 2; ++b) {
             const int cntRem = m - b;
@@ -652,6 +756,7 @@ struct BinByBinSolver {
         }
 
         takeVec.assign(m, vector<int>(d, 0));
+        activeList.assign(max(1, m - 2), {});
         sufReach.assign(max(1, m - 2), vector<DynBits>(d + 1));
 
         if (solveBin(0)) {
@@ -898,7 +1003,134 @@ struct ShipByShipSolver {
     }
 };
 
-// Engine 3A: Fast Randomized Subset-Sum Peeling.
+// Engine 3A: Ultra-fast Randomized Ship Placement with exact 2-bin DP finish (~2 us/trial).
+struct FastRandomPlaceSolver {
+    bool run(const Instance& inst, int timeLimitMs, uint32_t seed,
+             vector<vector<int>>& outSol) {
+        const int n = inst.n;
+        const int m = inst.m;
+        mt19937 rng(seed);
+        const auto deadline = Clock::now() + chrono::milliseconds(timeLimitMs);
+
+        vector<int> descShips = inst.ships;
+        sort(descShips.begin(), descShips.end(), greater<int>());
+        vector<int> order = descShips;
+        vector<int> rem(m);
+        vector<int> assign(n);
+        vector<int> remItems;
+        remItems.reserve(n);
+
+        for (int trial = 0; ; ++trial) {
+            if ((trial & 63) == 0 && Clock::now() >= deadline) break;
+
+            const int strat = trial % 4;
+            if (strat == 0) {
+                order = descShips;
+                for (int i = 0; i + 1 < n; ++i) {
+                    if (rng() % 3 == 0) swap(order[i], order[i + 1]);
+                }
+            } else if (strat == 1) {
+                order = descShips;
+                for (int k = 0; k < n; ++k) {
+                    int a = rng() % n;
+                    int b = min(n - 1, a + static_cast<int>(rng() % 8));
+                    swap(order[a], order[b]);
+                }
+            } else {
+                order = inst.ships;
+                shuffle(order.begin(), order.end(), rng);
+            }
+
+            rem = inst.rows;
+            int activeCnt = m;
+            bool ok = true;
+            int cutIdx = n;
+
+            for (int i = 0; i < n; ++i) {
+                if (activeCnt <= 2) {
+                    cutIdx = i;
+                    break;
+                }
+                const int w = order[i];
+                int cands[10];
+                int cc = 0;
+                int exactBin = -1;
+                for (int b = 0; b < m; ++b) {
+                    if (rem[b] == w) {
+                        exactBin = b;
+                        break;
+                    }
+                    if (rem[b] > w) cands[cc++] = b;
+                }
+                int pick = -1;
+                if (exactBin != -1 && (strat != 3 || (rng() & 1))) {
+                    pick = exactBin;
+                } else if (cc > 0) {
+                    if (strat == 0) {
+                        // Prefer tighter bins with randomness.
+                        int b1 = cands[rng() % cc];
+                        int b2 = cands[rng() % cc];
+                        pick = (rem[b1] < rem[b2]) ? b1 : b2;
+                    } else if (strat == 1) {
+                        // Prefer looser bins with randomness.
+                        int b1 = cands[rng() % cc];
+                        int b2 = cands[rng() % cc];
+                        pick = (rem[b1] > rem[b2]) ? b1 : b2;
+                    } else {
+                        pick = cands[rng() % cc];
+                    }
+                } else if (exactBin != -1) {
+                    pick = exactBin;
+                } else {
+                    ok = false;
+                    break;
+                }
+                assign[i] = pick;
+                rem[pick] -= w;
+                if (rem[pick] == 0) --activeCnt;
+            }
+
+            if (!ok) continue;
+
+            if (activeCnt == 0) {
+                outSol.assign(m, {});
+                for (int i = 0; i < cutIdx; ++i) outSol[assign[i]].push_back(order[i]);
+                return true;
+            }
+            if (activeCnt == 1) {
+                int lastB = -1;
+                for (int b = 0; b < m; ++b) {
+                    if (rem[b] > 0) lastB = b;
+                }
+                outSol.assign(m, {});
+                for (int i = 0; i < cutIdx; ++i) outSol[assign[i]].push_back(order[i]);
+                for (int i = cutIdx; i < n; ++i) outSol[lastB].push_back(order[i]);
+                return true;
+            }
+            if (activeCnt == 2) {
+                int b0 = -1, b1 = -1;
+                for (int b = 0; b < m; ++b) {
+                    if (rem[b] > 0) {
+                        if (b0 == -1) b0 = b;
+                        else b1 = b;
+                    }
+                }
+                remItems.assign(order.begin() + cutIdx, order.end());
+                vector<int> o0, o1;
+                if (solveTwoBins(remItems, rem[b0], rem[b1], o0, o1)) {
+                    outSol.assign(m, {});
+                    for (int i = 0; i < cutIdx; ++i) outSol[assign[i]].push_back(order[i]);
+                    for (int x : o0) outSol[b0].push_back(x);
+                    for (int x : o1) outSol[b1].push_back(x);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+// Engine 3B: Randomized Subset-Sum Peeling with unbiased proportional sampling.
 struct RandomizedPeelSolver {
     bool run(const Instance& inst, int timeLimitMs, uint32_t seed,
              vector<vector<int>>& outSol) {
@@ -934,8 +1166,10 @@ struct RandomizedPeelSolver {
                 shuffle(remItems.begin(), remItems.end(), rng);
                 const int k = static_cast<int>(remItems.size());
                 const int nWords = wordsFor(target);
+                int totalRemSum = 0;
                 dp[0].resetOne(nWords);
                 for (int i = 0; i < k; ++i) {
+                    totalRemSum += remItems[i];
                     DynBits::orShiftCopy(dp[i], dp[i + 1], remItems[i], nWords);
                 }
                 if (!dp[k].test(target)) {
@@ -943,12 +1177,18 @@ struct RandomizedPeelSolver {
                     break;
                 }
                 int rem = target;
+                int availSum = totalRemSum;
                 nextItems.clear();
                 for (int i = k - 1; i >= 0; --i) {
                     const int w = remItems[i];
                     const bool canTake = (rem >= w && dp[i].test(rem - w));
                     const bool canSkip = dp[i].test(rem);
-                    bool take = (canTake && canSkip) ? ((rng() & 1) != 0) : canTake;
+                    bool take = canTake;
+                    if (canTake && canSkip) {
+                        // Sample proportionally to rem / availSum to avoid tail-clustering bias.
+                        take = (static_cast<int>(rng() % static_cast<uint32_t>(max(1, availSum))) < rem);
+                    }
+                    availSum -= w;
                     if (take) {
                         cur[b].push_back(w);
                         rem -= w;
@@ -971,7 +1211,8 @@ struct RandomizedPeelSolver {
     }
 };
 
-// Engine 3B: Simulated Annealing + 2-Bin/3-Bin Exact DP Large Neighborhood Search (LNS).
+// Engine 3C: Simulated Annealing + 2-Bin/3-Bin Exact DP Large Neighborhood Search (LNS).
+// Includes 3-bin exact repair pooling 2 imbalanced bins + 1 exact bin to escape local traps.
 struct LocalSearchLNSSolver {
     bool run(const Instance& inst, int timeLimitMs, int saStepsPerRestart,
              uint32_t seed, vector<vector<int>>& outSol) {
@@ -990,6 +1231,30 @@ struct LocalSearchLNSSolver {
             int e = 0;
             for (int b = 0; b < m; ++b) e += abs(bsum[b] - inst.rows[b]);
             return e;
+        };
+
+        auto trySolveSubBins = [&](const vector<int>& idxs, int& err, int maxSt, int ms) -> bool {
+            Instance sub;
+            sub.m = static_cast<int>(idxs.size());
+            for (int b : idxs) {
+                sub.rows.push_back(inst.rows[b]);
+                sub.ships.insert(sub.ships.end(), bins[b].begin(), bins[b].end());
+            }
+            sub.n = static_cast<int>(sub.ships.size());
+            vector<vector<int>> subSol;
+            if (b3.run(sub, BinByBinSolver::BinOrder::SmallestFirst,
+                       BinByBinSolver::ShipOrder::Desc, false, maxSt, ms,
+                       rng(), nullptr, subSol)) {
+                int oldE = 0;
+                for (int b : idxs) oldE += abs(bsum[b] - inst.rows[b]);
+                for (int k = 0; k < sub.m; ++k) {
+                    bins[idxs[k]] = std::move(subSol[k]);
+                    bsum[idxs[k]] = inst.rows[idxs[k]];
+                }
+                err -= oldE;
+                return true;
+            }
+            return false;
         };
 
         auto repair2Bin = [&](int& err, bool try3Bin) {
@@ -1060,23 +1325,15 @@ struct LocalSearchLNSSolver {
                     if (bsum[b] != inst.rows[b]) bad.push_back(b);
                 }
                 if (bad.size() == 3) {
-                    Instance sub;
-                    sub.m = 3;
-                    for (int b : bad) {
-                        sub.rows.push_back(inst.rows[b]);
-                        sub.ships.insert(sub.ships.end(), bins[b].begin(), bins[b].end());
+                    trySolveSubBins(bad, err, 1000, 3);
+                } else if (bad.size() == 2) {
+                    // Pool the 2 imbalanced bins with each already-exact bin to escape local optima.
+                    for (int c = 0; c < m && err > 0 && Clock::now() < deadline; ++c) {
+                        if (c == bad[0] || c == bad[1]) continue;
+                        if (trySolveSubBins({bad[0], bad[1], c}, err, 800, 2)) break;
                     }
-                    sub.n = static_cast<int>(sub.ships.size());
-                    vector<vector<int>> subSol;
-                    if (b3.run(sub, BinByBinSolver::BinOrder::SmallestFirst,
-                               BinByBinSolver::ShipOrder::Desc, false, 500, 3,
-                               rng(), nullptr, subSol)) {
-                        for (int k = 0; k < 3; ++k) {
-                            bins[bad[k]] = std::move(subSol[k]);
-                            bsum[bad[k]] = inst.rows[bad[k]];
-                        }
-                        err = 0;
-                    }
+                } else if (bad.size() == 4) {
+                    trySolveSubBins(bad, err, 1200, 3);
                 }
             }
         };
@@ -1223,7 +1480,7 @@ struct LocalSearchLNSSolver {
     }
 };
 
-vector<vector<int>> solve(const Instance& inst) {
+vector<vector<int>> solveScaled(const Instance& inst) {
     vector<vector<int>> sol;
 
     // Engine 0: Exact polynomial-time DP for M == 2.
@@ -1236,79 +1493,129 @@ vector<vector<int>> solve(const Instance& inst) {
     DeadTable dead;
     BinByBinSolver bbb;
     ShipByShipSolver sbs;
+    FastRandomPlaceSolver frp;
     RandomizedPeelSolver peel;
     LocalSearchLNSSolver lns;
 
-    // Phase 1: Fast time-sliced probes across all complementary paradigms.
+    // Stage 1 (~36 ms): Quick probes across every paradigm to catch fast cases immediately.
     if (sbs.run(inst, ShipByShipSolver::FitMode::Tightest,
                 ShipByShipSolver::ShipOrder::Desc, 40000, 8, 1, &dead, sol) &&
         verifySolution(inst, sol)) {
         return sol;
     }
-    if (peel.run(inst, 6, 2, sol) && verifySolution(inst, sol)) {
+    if (frp.run(inst, 6, 2, sol) && verifySolution(inst, sol)) {
+        return sol;
+    }
+    if (peel.run(inst, 6, 3, sol) && verifySolution(inst, sol)) {
         return sol;
     }
     if (sbs.run(inst, ShipByShipSolver::FitMode::Tightest,
-                ShipByShipSolver::ShipOrder::RarestFirst, 40000, 8, 3, &dead, sol) &&
+                ShipByShipSolver::ShipOrder::RarestFirst, 40000, 8, 4, &dead, sol) &&
         verifySolution(inst, sol)) {
         return sol;
     }
+    if (lns.run(inst, 8, 2000, 42, sol) && verifySolution(inst, sol)) {
+        return sol;
+    }
+
+    // Stage 2 (~480 ms): Deep continuous memoized exact runs without premature DeadTable resets.
+    vector<int> mrvOrder;
     if (bbb.run(inst, BinByBinSolver::BinOrder::RootMRV,
-                BinByBinSolver::ShipOrder::Desc, false, 80000, 60, 4, &dead, sol) &&
-        verifySolution(inst, sol)) {
-        return sol;
-    }
-    if (lns.run(inst, 20, 3000, 42, sol) && verifySolution(inst, sol)) {
-        return sol;
-    }
-    if (bbb.run(inst, BinByBinSolver::BinOrder::LargestFirst,
-                BinByBinSolver::ShipOrder::Desc, false, 50000, 25, 5, &dead, sol) &&
-        verifySolution(inst, sol)) {
-        return sol;
-    }
-    if (bbb.run(inst, BinByBinSolver::BinOrder::SmallestFirst,
-                BinByBinSolver::ShipOrder::Asc, false, 50000, 25, 6, &dead, sol) &&
-        verifySolution(inst, sol)) {
-        return sol;
-    }
-    if (sbs.run(inst, ShipByShipSolver::FitMode::Loosest,
-                ShipByShipSolver::ShipOrder::Desc, 60000, 12, 7, &dead, sol) &&
+                BinByBinSolver::ShipOrder::Desc, false, 5000000, 280, 5, &dead, sol, &mrvOrder) &&
         verifySolution(inst, sol)) {
         return sol;
     }
 
-    // Phase 2: Escalating time-sliced portfolio across exact memoized & randomized solvers.
-    uint32_t seed = 100;
-    int sliceMs = 50;
-    int64_t stateBudget = 200000;
-    for (int round = 0; round < 20; ++round) {
+    vector<int> largestOrder(inst.m);
+    iota(largestOrder.begin(), largestOrder.end(), 0);
+    sort(largestOrder.begin(), largestOrder.end(),
+         [&](int a, int b) { return inst.rows[a] > inst.rows[b]; });
+    if (largestOrder != mrvOrder) {
+        if (bbb.run(inst, BinByBinSolver::BinOrder::LargestFirst,
+                    BinByBinSolver::ShipOrder::Desc, false, 2000000, 100, 6, &dead, sol) &&
+            verifySolution(inst, sol)) {
+            return sol;
+        }
+    }
+
+    if (sbs.run(inst, ShipByShipSolver::FitMode::Tightest,
+                ShipByShipSolver::ShipOrder::Desc, 2000000, 100, 7, &dead, sol) &&
+        verifySolution(inst, sol)) {
+        return sol;
+    }
+
+    // Stage 3: Heavy randomized & alternative-order exact portfolio.
+    if (lns.run(inst, 100, 6000, 101, sol) && verifySolution(inst, sol)) {
+        return sol;
+    }
+    if (bbb.run(inst, BinByBinSolver::BinOrder::RootMRV,
+                BinByBinSolver::ShipOrder::Asc, false, 2000000, 100, 8, &dead, sol) &&
+        verifySolution(inst, sol)) {
+        return sol;
+    }
+    if (frp.run(inst, 60, 102, sol) && verifySolution(inst, sol)) {
+        return sol;
+    }
+    if (peel.run(inst, 60, 103, sol) && verifySolution(inst, sol)) {
+        return sol;
+    }
+    if (sbs.run(inst, ShipByShipSolver::FitMode::Tightest,
+                ShipByShipSolver::ShipOrder::RarestFirst, 2000000, 80, 9, &dead, sol) &&
+        verifySolution(inst, sol)) {
+        return sol;
+    }
+
+    uint32_t seed = 200;
+    for (int round = 0; round < 16; ++round) {
         if (bbb.run(inst,
                     (round % 2 == 0) ? BinByBinSolver::BinOrder::RootMRV
                                      : BinByBinSolver::BinOrder::Random,
-                    (round % 3 == 0) ? BinByBinSolver::ShipOrder::Desc
-                                     : BinByBinSolver::ShipOrder::Random,
-                    round > 0, stateBudget, sliceMs, ++seed, &dead, sol) &&
+                    BinByBinSolver::ShipOrder::Random,
+                    true, 2000000, 80, ++seed, &dead, sol) &&
             verifySolution(inst, sol)) {
             return sol;
         }
         if (sbs.run(inst, ShipByShipSolver::FitMode::Random,
                     (round % 2 == 0) ? ShipByShipSolver::ShipOrder::Desc
                                      : ShipByShipSolver::ShipOrder::RarestFirst,
-                    stateBudget, sliceMs, ++seed, &dead, sol) &&
+                    2000000, 60, ++seed, &dead, sol) &&
             verifySolution(inst, sol)) {
             return sol;
         }
-        if (peel.run(inst, sliceMs / 2, ++seed, sol) && verifySolution(inst, sol)) {
+        if (frp.run(inst, 40, ++seed, sol) && verifySolution(inst, sol)) {
             return sol;
         }
-        if (lns.run(inst, sliceMs, 5000 + round * 2000, ++seed, sol) &&
+        if (lns.run(inst, 80, 8000 + round * 2000, ++seed, sol) &&
             verifySolution(inst, sol)) {
             return sol;
         }
-        sliceMs = min(sliceMs * 3 / 2, 250);
-        stateBudget = min<int64_t>(stateBudget * 2, 5000000);
     }
     return sol;
+}
+
+int gcdInt(int a, int b) {
+    while (b != 0) {
+        int t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+vector<vector<int>> solve(const Instance& inst) {
+    int g = 0;
+    for (int x : inst.ships) g = gcdInt(g, x);
+    for (int r : inst.rows) g = gcdInt(g, r);
+    if (g <= 1) return solveScaled(inst);
+
+    Instance scaled = inst;
+    for (int& x : scaled.ships) x /= g;
+    for (int& r : scaled.rows) r /= g;
+    auto ans = solveScaled(scaled);
+    for (auto& row : ans) {
+        for (int& x : row) x *= g;
+    }
+    return ans;
 }
 
 }  // namespace
