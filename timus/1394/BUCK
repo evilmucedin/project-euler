@@ -1,0 +1,6 @@
+cxx_binary(
+  name="1394",
+  srcs=[
+    "1394.cpp",
+  ],
+)

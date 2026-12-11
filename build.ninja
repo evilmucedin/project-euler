@@ -397,12 +397,14 @@ subninja searchIndex/build.ninja
 subninja timus/1013/build.ninja
 subninja timus/1071/build.ninja
 subninja timus/1369/build.ninja
+subninja timus/1394/build.ninja
 subninja timus/1589/build.ninja
 subninja timus/1683/build.ninja
 subninja timus/1688/build.ninja
 subninja timus/1961/build.ninja
 subninja timus/2056/build.ninja
 subninja timus/2217/build.ninja
+subninja timus/2244/build.ninja
 subninja tiny_dnn/build.ninja
 subninja tiny_dnn/cereal/build.ninja
 subninja tqdm/build.ninja
