@@ -1,0 +1,13 @@
+cxx_test(
+    name="intSortingStressTest",
+    srcs=[
+        "intSortingStressTest.cpp",
+    ],
+    compiler_flags=[
+        "-O3",
+    ],
+    deps=[
+        "//gtest:gtest",
+        "//lib/sortingFun:intSorting",
+    ],
+)
