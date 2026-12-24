@@ -1,0 +1,30 @@
+cxx_library(
+    name="intSorting",
+    exported_headers=[
+        "intSorting.h",
+        "intSortingRu.h",
+    ],
+    srcs=[
+        "intSorting.cpp",
+        "intSortingRu.cpp",
+    ],
+    compiler_flags=[
+        "-O3",
+    ],
+    visibility=[
+        "PUBLIC",
+    ],
+)
+
+cxx_binary(
+    name="intSortingBench",
+    srcs=[
+        "intSortingBench.cpp",
+    ],
+    compiler_flags=[
+        "-O3",
+    ],
+    deps=[
+        ":intSorting",
+    ],
+)

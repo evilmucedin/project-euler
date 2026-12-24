@@ -4,4 +4,9 @@ build --cxxopt=-std=c++17
 build --copt=-I.
 build --java_language_version=21 --java_runtime_version=remotejdk_21
 common --noenable_bzlmod
+common --enable_platform_specific_config
+# Use Xcode's matching macOS SDK when linking so Xcode's ld does not fail on
+# newer CommandLineTools SDK .tbd files (e.g. unknown arch arm64e.x1-macos).
+build:macos --linkopt=-isysroot
+build:macos --linkopt=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 
